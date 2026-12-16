@@ -657,7 +657,23 @@ fn pin_pages(app: &XoolFiles, columns: usize, tile_size: f32, p: &Colors, cx: &m
     } else { grid.into_any_element() };
     div().flex().flex_col().flex_shrink_0()
         .child(FolderDropTarget::Pins(None).accept(
-            div().id("workspace-pin-grid").w_full().overflow_hidden().child(grid), p, cx))
+            div().id("workspace-pin-grid").w_full().overflow_hidden().child(grid)
+                .when(count > 1, |grid| grid.on_scroll_wheel(cx.listener(
+                    move |app: &mut XoolFiles, event: &ScrollWheelEvent, _, cx| {
+                        if cx.has_active_drag() || event.modifiers.control || event.modifiers.shift { return; }
+                        let vertical = match event.delta {
+                            ScrollDelta::Lines(delta) => delta.y,
+                            ScrollDelta::Pixels(delta) if delta.y.abs() >= px(12.) => f32::from(delta.y),
+                            _ => 0.,
+                        };
+                        if vertical != 0. {
+                            let page = app.workspace_ui.page;
+                            let next = if vertical > 0. { page.saturating_sub(1) } else { page + 1 };
+                            app.set_workspace_page(next, cx);
+                            cx.stop_propagation();
+                        }
+                    },
+                ))), p, cx))
         .child(FolderDropTarget::Pins(None).accept(div().id("workspace-page-dots").w_full().h(px(22.)).overflow_x_scroll()
             .flex().items_center().when(count <= if columns == 1 { 2 } else { 12 }, |dots| dots.justify_center())
             .children((0..count).map(|index| {
@@ -816,29 +832,8 @@ fn workspace_rows(app: &XoolFiles, p: &Colors, cx: &mut Context<XoolFiles>) -> A
         Some(NameEdit::Divider(index) | NameEdit::Group(index) | NameEdit::Web(index)) => Some(index),
         _ => None,
     };
-    let stride = prefs.row_density.stride();
     let mut list = div().id("workspace-rows").w_full().flex().flex_col().flex_shrink_0();
-    for index in space.row_order(prefs.access_order, None) {
-        let row = &space.rows[index];
-        list = list.child(workspace_row(app, index, row, p, cx));
-        if let Item::Group { collapsed, .. } = row.item {
-            let progress = app.workspace_ui.group_progress(row.id, collapsed);
-            if progress > 0. {
-                let children = space.row_order(prefs.access_order, Some(row.id));
-                list = list.child(div().id(("workspace-group-children", row.id))
-                    .relative().top(px(app.workspace_ui.row_offset(row.id)))
-                    .flex().flex_col().flex_shrink_0().overflow_hidden()
-                    .h(px(stride * children.len() as f32 * progress))
-                    .when(!prefs.icon_only_panel, |list| list.pl(px(12.)))
-                    .child(div().flex().flex_col().flex_shrink_0()
-                        .relative().top(px(-5. * (1. - progress)))
-                        .children(children.into_iter().map(|index| workspace_row(app, index, &space.rows[index], p, cx)))));
-            }
-        }
-        if insertion == Some(index + 1) && index + 1 != space.rows.len() {
-            list = list.child(name_editor(app, p, cx));
-        }
-    }
+    list = list.children(workspace_branch(app, None, insertion, p, cx).0);
     if insertion == Some(space.rows.len()) {
         list = list.child(name_editor(app, p, cx));
     }
@@ -849,6 +844,41 @@ fn workspace_rows(app: &XoolFiles, p: &Colors, cx: &mut Context<XoolFiles>) -> A
             p, cx));
     }
     list.into_any_element()
+}
+
+fn workspace_branch(
+    app: &XoolFiles, parent: Option<u64>, insertion: Option<usize>, p: &Colors, cx: &mut Context<XoolFiles>,
+) -> (Vec<AnyElement>, f32) {
+    let prefs = &app.settings.workspaces;
+    let space = prefs.current();
+    let stride = prefs.row_density.stride();
+    let mut elements = Vec::new();
+    let mut height = 0.;
+    for index in space.row_order(prefs.access_order, parent) {
+        let row = &space.rows[index];
+        elements.push(workspace_row(app, index, row, p, cx));
+        height += stride;
+        if let Item::Group { collapsed, .. } = row.item {
+            let progress = app.workspace_ui.group_progress(row.id, collapsed);
+            if progress > 0. {
+                let (children, children_height) = workspace_branch(app, Some(row.id), insertion, p, cx);
+                let visible_height = children_height * progress;
+                let inherited_offset = parent.map_or(0., |id| app.workspace_ui.row_offset(id));
+                height += visible_height;
+                elements.push(div().id(("workspace-group-children", row.id))
+                    .relative().top(px(app.workspace_ui.row_offset(row.id) - inherited_offset))
+                    .flex().flex_col().flex_shrink_0().overflow_hidden().h(px(visible_height))
+                    .when(!prefs.icon_only_panel, |list| list.pl(px(12.)))
+                    .child(div().flex().flex_col().flex_shrink_0()
+                        .relative().top(px(-5. * (1. - progress))).children(children))
+                    .into_any_element());
+            }
+        }
+        if parent.is_none() && insertion == Some(index + 1) && index + 1 != space.rows.len() {
+            elements.push(name_editor(app, p, cx));
+        }
+    }
+    (elements, height)
 }
 
 fn workspace_row(app: &XoolFiles, index: usize, row: &Row, p: &Colors, cx: &mut Context<XoolFiles>) -> AnyElement {
@@ -967,6 +997,10 @@ fn workspace_row(app: &XoolFiles, index: usize, row: &Row, p: &Colors, cx: &mut 
                     let _ = action_owner.update(cx, |app, cx| app.edit_workspace_name(NameEdit::RenameDivider(id), window, cx));
                 })),
                 Item::Group { .. } => {
+                    let open_owner = owner.clone();
+                    let menu = menu.item(PopupMenuItem::new(tr("Abrir todo", "Open all")).on_click(move |_, window, cx| {
+                        let _ = open_owner.update(cx, |app, cx| app.open_workspace_group(id, window, cx));
+                    }));
                     let menu = menu.item(PopupMenuItem::new(tr("Renombrar carpeta", "Rename folder")).on_click(move |_, window, cx| {
                         let _ = action_owner.update(cx, |app, cx| app.edit_workspace_name(NameEdit::RenameGroup(id), window, cx));
                     }));
@@ -1016,7 +1050,7 @@ fn workspace_row(app: &XoolFiles, index: usize, row: &Row, p: &Colors, cx: &mut 
                 .when(drop_mark == Some(RowDestination::Before(id)), |line| line.top(px(0.)))
                 .when(drop_mark == Some(RowDestination::After(id)), |line| line.bottom(px(-1.)))))
         .when(movable, |slot| slot
-            .on_drag(RowDrag { id, path, can_group: row.item.is_shortcut() }, move |_, _, _, cx| {
+            .on_drag(RowDrag { id, path, can_group: !divider }, move |_, _, _, cx| {
                 cx.new(|_| DragGhost { label: reorder_label.clone().into(), count: 1, colors, icon })
             })
             .on_drag_move::<RowDrag>(cx.listener(move |app: &mut XoolFiles, event: &gpui::DragMoveEvent<RowDrag>, _, cx| {

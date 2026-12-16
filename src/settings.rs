@@ -80,6 +80,19 @@ impl Accent {
             Self::Rose => 0xf28db2,
         }
     }
+
+    pub(crate) fn redesigned_rgb(self) -> u32 {
+        match self {
+            Self::Amber => 0xe9a33f,
+            Self::Red => 0xe26a63,
+            Self::Green => 0x74b984,
+            Self::Yellow => 0xdfc04f,
+            Self::Purple => 0x9d82e8,
+            Self::Gray => 0x9aa0a6,
+            Self::Blue => 0x5f8ceb,
+            Self::Rose => 0xe38aa9,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,8 +245,8 @@ impl Default for HoverFields {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AudioVisualization {
-    #[default]
     Bars,
+    #[default]
     Centered,
     Wave,
 }
@@ -281,7 +294,8 @@ pub(crate) const DETAIL_COLUMNS: usize = 8;
 impl DetailColumn {
     pub const ALL: [Self; DETAIL_COLUMNS] = [Self::Modified, Self::Kind, Self::Size,
         Self::Created, Self::Accessed, Self::Folders, Self::Status, Self::Priority];
-    pub const MIN_WIDTHS: [f32; DETAIL_COLUMNS] = [90.; DETAIL_COLUMNS];
+    // Reserve room for the localized date and 24-hour time, including cell insets.
+    pub const MIN_WIDTHS: [f32; DETAIL_COLUMNS] = [112., 90., 90., 112., 112., 90., 90., 90.];
     pub const DEFAULT_WIDTHS: [f32; DETAIL_COLUMNS] = [138., 142., 90., 150., 150., 130., 106., 92.];
 
     pub fn label(self) -> &'static str {
@@ -983,6 +997,31 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn date_columns_expand_only_narrow_saved_timestamp_widths() {
+        let settings: Settings = serde_json::from_str(r#"{"detail_widths":[90,91,90,91,160,91,91,91]}"#).unwrap();
+        assert_eq!(settings.detail_widths, [112., 91., 90., 112., 160., 91., 91., 91.]);
+    }
+
+    #[test]
+    fn audio_preview_defaults_to_centered_bars_and_keeps_saved_choices() {
+        assert_eq!(Settings::default().audio_visualization, AudioVisualization::Centered);
+        let unspecified: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(unspecified.audio_visualization, AudioVisualization::Centered);
+        for (name, expected) in [
+            ("bars", AudioVisualization::Bars),
+            ("centered", AudioVisualization::Centered),
+            ("wave", AudioVisualization::Wave),
+        ] {
+            let saved: Settings = serde_json::from_value(serde_json::json!({
+                "audio_visualization": name,
+            })).unwrap();
+            assert_eq!(saved.audio_visualization, expected);
+            assert_eq!(serde_json::to_value(saved).unwrap()["audio_visualization"], name);
+        }
+    }
+
 
     #[test]
     fn moving_labels_only_changes_the_targeted_column() {

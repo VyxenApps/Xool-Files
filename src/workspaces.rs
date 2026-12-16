@@ -77,27 +77,48 @@ impl Workspace {
         indices
     }
 
-    fn visible_positions(&self, order: AccessOrder, stride: f32) -> HashMap<u64, f32> {
-        let mut positions = HashMap::new();
-        let mut top = 0.;
-        for index in self.row_order(order, None) {
+    fn ordered_tree(&self, order: AccessOrder, parent: Option<u64>, visible_only: bool) -> Vec<usize> {
+        let mut stack = self.row_order(order, parent);
+        stack.reverse();
+        let mut result = Vec::new();
+        while let Some(index) = stack.pop() {
             let row = &self.rows[index];
-            positions.insert(row.id, top);
-            top += stride;
-            if matches!(row.item, Item::Group { collapsed: false, .. }) {
-                for child in self.row_order(order, Some(row.id)) {
-                    positions.insert(self.rows[child].id, top);
-                    top += stride;
-                }
+            result.push(index);
+            if matches!(row.item, Item::Group { collapsed, .. } if !visible_only || !collapsed) {
+                stack.extend(self.row_order(order, Some(row.id)).into_iter().rev());
             }
         }
-        positions
+        result
+    }
+
+    fn visible_positions(&self, order: AccessOrder, stride: f32) -> HashMap<u64, f32> {
+        self.ordered_tree(order, None, true).into_iter().enumerate()
+            .map(|(position, index)| (self.rows[index].id, position as f32 * stride))
+            .collect()
     }
 
     fn rows_in_display_order(&self, order: AccessOrder) -> Vec<Row> {
-        self.row_order(order, None).into_iter().flat_map(|index| {
-            std::iter::once(index).chain(self.row_order(order, Some(self.rows[index].id)))
-        }).map(|index| self.rows[index].clone()).collect()
+        self.ordered_tree(order, None, false).into_iter()
+            .map(|index| self.rows[index].clone()).collect()
+    }
+
+    fn can_parent(&self, id: u64, mut parent: Option<u64>) -> bool {
+        let mut visited = HashSet::from([id]);
+        while let Some(candidate) = parent {
+            if !visited.insert(candidate) { return false; }
+            let Some(group) = self.rows.iter().find(|row| row.id == candidate
+                && matches!(row.item, Item::Group { .. })) else { return false; };
+            parent = group.parent;
+        }
+        true
+    }
+
+    pub(crate) fn can_move_to(&self, id: u64, destination: RowDestination) -> bool {
+        self.destination(destination).is_some_and(|(_, parent)| {
+            self.rows.iter().find(|row| row.id == id).is_some_and(|row| {
+                parent.is_none() || (!matches!(row.item, Item::Divider(_)) && self.can_parent(id, parent))
+            })
+        })
     }
 
     fn projected_row_offsets(&self, id: u64, destination: RowDestination, order: AccessOrder, stride: f32) -> HashMap<u64, f32> {
@@ -258,7 +279,7 @@ impl Workspace {
     fn move_row(&mut self, id: u64, destination: RowDestination) -> bool {
         let Some(from) = self.rows.iter().position(|row| row.id == id) else { return false; };
         let Some((to, parent)) = self.destination(destination) else { return false; };
-        if parent.is_some() && !self.rows[from].item.is_shortcut() { return false; }
+        if !self.can_move_to(id, destination) { return false; }
         let to = to - usize::from(from < to);
         if from == to && self.rows[from].parent == parent { return false; }
         let mut row = self.rows.remove(from);
@@ -345,10 +366,11 @@ impl Preferences {
             space.recent_accesses.truncate(100);
             let mut ids = HashSet::new();
             space.rows.retain(|row| ids.insert(row.id));
-            let groups: HashSet<_> = space.rows.iter()
-                .filter(|row| matches!(row.item, Item::Group { .. })).map(|row| row.id).collect();
-            for row in &mut space.rows {
-                row.parent = row.parent.filter(|parent| row.item.is_shortcut() && groups.contains(parent));
+            for index in 0..space.rows.len() {
+                let row = &space.rows[index];
+                if matches!(row.item, Item::Divider(_)) || !space.can_parent(row.id, row.parent) {
+                    space.rows[index].parent = None;
+                }
             }
             space.trim_pins();
         }
@@ -925,6 +947,30 @@ impl XoolFiles {
         }
     }
 
+    pub(crate) fn open_workspace_group(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let prefs = &self.settings.workspaces;
+        let space = prefs.current();
+        let items: Vec<_> = space.ordered_tree(prefs.access_order, Some(id), false).into_iter()
+            .map(|index| &space.rows[index].item).filter(|item| item.is_shortcut()).cloned().collect();
+        if self.settings.confirm_open_multiple && items.len() >= self.settings.confirm_open_count.max(2) {
+            self.dialog = Some(crate::app::Dialog::OpenWorkspaceGroup(items));
+            self.focus_root(window);
+            cx.notify();
+        } else {
+            self.open_workspace_group_items(items, window, cx);
+        }
+    }
+
+    pub(crate) fn open_workspace_group_items(&mut self, items: Vec<Item>, window: &mut Window, cx: &mut Context<Self>) {
+        for item in items {
+            match item {
+                Item::Folder(path) | Item::File(path) => self.open_workspace_location(path, window, cx),
+                Item::Web(url) => self.open_workspace_url(&url, cx),
+                _ => {}
+            }
+        }
+    }
+
     pub(crate) fn open_workspace_url(&mut self, value: &str, cx: &mut Context<Self>) {
         if let Some(url) = parse_web_shortcut(value) {
             cx.open_url(url.as_str());
@@ -994,12 +1040,13 @@ impl XoolFiles {
     pub(crate) fn remove_workspace_row(&mut self, id: u64, cx: &mut Context<Self>) {
         let space = self.settings.workspaces.current_mut();
         let Some(index) = space.rows.iter().position(|row| row.id == id) else { return; };
-        if matches!(space.rows.remove(index).item, Item::Group { .. }) {
+        let removed = space.rows.remove(index);
+        if matches!(removed.item, Item::Group { .. }) {
             let index = space.rows[..index].iter().filter(|row| row.parent != Some(id)).count();
             let children: Vec<_> = space.rows.extract_if(.., |row| {
                 let child = row.parent == Some(id);
                 if child {
-                    row.parent = None;
+                    row.parent = removed.parent;
                 }
                 child
             }).collect();
@@ -1020,6 +1067,11 @@ impl XoolFiles {
         ui.drop_bounds = Some(bounds);
         if ui.row_target == Some(destination) && ui.dragged_row == Some(id) { return; }
         let prefs = &self.settings.workspaces;
+        if !prefs.current().can_move_to(id, destination) {
+            ui.clear_row_preview();
+            cx.notify();
+            return;
+        }
         let next = prefs.current().projected_row_offsets(id, destination, prefs.access_order, prefs.row_density.stride());
         ui.row_target = Some(destination);
         ui.dragged_row = Some(id);
@@ -1135,6 +1187,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nested_groups_keep_children_and_cannot_form_cycles() {
+        let mut prefs = Preferences::default();
+        let workspace = prefs.current_mut();
+        let group = |name: &str| Item::Group { name: name.into(), collapsed: false, style: AccessStyle::default() };
+        let outer = workspace.add_row(0, group("Outer"));
+        let inner = workspace.add_row(1, group("Inner"));
+        let file = workspace.add_row(2, Item::File(PathBuf::from("notes.txt")));
+        assert!(workspace.move_row(file, RowDestination::Group(inner)));
+        assert!(workspace.move_row(inner, RowDestination::Group(outer)));
+        assert!(!workspace.move_row(outer, RowDestination::Group(inner)));
+        assert!(!workspace.move_row(outer, RowDestination::Before(file)));
+        prefs.validate();
+        let workspace = prefs.current();
+        let descendants: Vec<_> = workspace.ordered_tree(AccessOrder::Manual, Some(outer), false)
+            .into_iter().map(|index| workspace.rows[index].id).collect();
+        assert_eq!(descendants, [inner, file]);
+        assert_eq!(workspace.visible_positions(AccessOrder::Manual, 30.)[&file], 60.);
+    }
+
+    #[test]
     fn web_shortcut_can_move_into_an_empty_closed_group() {
         let mut workspace = Workspace::default();
         let group = workspace.add_row(0, Item::Group {
@@ -1234,7 +1306,8 @@ mod tests {
         let second = space.add_row(2, Item::Group { name: "Archive".into(), collapsed: false, style: AccessStyle::default() });
         assert!(space.move_row(folder, RowDestination::Group(first)));
         assert_eq!(space.rows.iter().find(|row| row.id == folder).unwrap().parent, Some(first));
-        assert!(!space.move_row(second, RowDestination::Before(folder)));
+        assert!(space.move_row(second, RowDestination::Before(folder)));
+        assert_eq!(space.rows.iter().find(|row| row.id == second).unwrap().parent, Some(first));
         assert!(space.move_row(folder, RowDestination::Group(second)));
         assert_eq!(space.rows.last().unwrap().parent, Some(second));
         let style = AccessTarget::Row(second).style_mut(&mut space).unwrap();

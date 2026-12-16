@@ -1346,7 +1346,7 @@ impl Element for TextElement {
             }
 
             if let Some(path) = prepaint.selection_path.take() {
-                window.paint_path(path, cx.theme().selection);
+                window.paint_path(path, state.selection_background.unwrap_or(cx.theme().selection));
             }
 
             // Paint hover highlight

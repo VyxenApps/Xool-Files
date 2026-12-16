@@ -43,7 +43,7 @@ use windows::Win32::UI::Shell::{
     FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_Videos, IShellItemImageFactory,
     SHCreateItemFromParsingName, SHFileOperationW, SHGetFileInfoW, SHGetImageList,
     SHGetKnownFolderPath, SHFILEINFOW, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHIL_EXTRALARGE,
-    SHIL_JUMBO, SHIL_LARGE, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_RESIZETOFIT, SHFILEOPSTRUCTW,
+    SHIL_JUMBO, SHIL_LARGE, SHIL_SMALL, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_RESIZETOFIT, SHFILEOPSTRUCTW,
     SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW, FO_COPY, FO_DELETE,
     FO_MOVE, SHEmptyRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND,
     SHQUERYRBINFO, SHQueryRecycleBinW,
@@ -54,7 +54,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HICON, ICONINFO, ICON_BIG, ICON_SMALL, LoadIconW, MB_ICONWARNING, MB_OK, MessageBoxW,
     GWL_STYLE, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
     SW_RESTORE, SW_SHOWNORMAL, SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync,
-    DefWindowProcW, HTCAPTION, WindowFromPoint, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+    DefWindowProcW, HTCAPTION, HTCLIENT, WindowFromPoint, WM_NCHITTEST, WM_NCLBUTTONDOWN,
     WM_NCLBUTTONDBLCLK, WM_NCDESTROY, WM_SETICON, WS_CAPTION,
     GetWindowPlacement, GetWindowRect, SetWindowPlacement, SW_SHOWMAXIMIZED, WINDOWPLACEMENT,
     WPF_RESTORETOMAXIMIZED,
@@ -90,6 +90,8 @@ thread_local! {
     static QUICK_SEARCH_HOTKEYS: RefCell<HashMap<isize, QuickSearchHotkey>> = RefCell::new(HashMap::new());
     static TITLE_DRAG_AREAS: RefCell<HashMap<isize, [Option<Bounds<Pixels>>; 2]>> =
         RefCell::new(HashMap::new());
+    static TITLE_TAB_AREAS: RefCell<HashMap<isize, Vec<Bounds<Pixels>>>> =
+        RefCell::new(HashMap::new());
 }
 
 pub fn record_title_drag_area(window: &Window, slot: usize, bounds: Option<Bounds<Pixels>>) {
@@ -99,6 +101,40 @@ pub fn record_title_drag_area(window: &Window, slot: usize, bounds: Option<Bound
     TITLE_DRAG_AREAS.with(|areas| {
         areas.borrow_mut().entry(hwnd_value(window)).or_default()[slot] = device_bounds;
     });
+}
+
+pub fn clear_title_tab_areas(window: &Window) {
+    TITLE_TAB_AREAS.with(|areas| areas.borrow_mut().entry(hwnd_value(window)).or_default().clear());
+}
+
+fn title_tab_client_rect(bounds: Bounds<Pixels>, clip: Bounds<Pixels>, scale: f32) -> Option<Bounds<Pixels>> {
+    // Lower split-pane bars don't overlap the native top resize edge.
+    if bounds.origin.y > gpui::px(1.) || !bounds.intersects(&clip) { return None; }
+    let visible = bounds.intersect(&clip);
+    Some(Bounds::new(visible.origin * scale,
+        gpui::size(visible.size.width * scale, visible.size.height.min(gpui::px(12.)) * scale)))
+}
+
+pub fn record_title_tab_area(window: &Window, bounds: Bounds<Pixels>) {
+    if let Some(rect) = title_tab_client_rect(bounds, window.content_mask().bounds, window.scale_factor()) {
+        TITLE_TAB_AREAS.with(|areas| areas.borrow_mut().entry(hwnd_value(window)).or_default().push(rect));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn visible_tab_gutter_is_clickable_without_taking_the_rest_of_the_resize_edge() {
+    use gpui::{point, px, size};
+    let slot = Bounds::new(point(px(64.), px(0.)), size(px(176.), px(42.)));
+    let clip = Bounds::new(point(px(80.), px(0.)), size(px(120.), px(42.)));
+    let rect = title_tab_client_rect(slot, clip, 1.25).unwrap();
+    assert!(rect.contains(&point(px(101.), px(1.))));
+    assert!(rect.contains(&point(px(149.), px(8.))));
+    assert!(!rect.contains(&point(px(99.), px(1.))));
+    assert!(!rect.contains(&point(px(251.), px(1.))));
+    assert!(!rect.contains(&point(px(150.), px(16.))));
+    let lower = Bounds::new(point(px(64.), px(28.)), size(px(176.), px(36.)));
+    assert!(title_tab_client_rect(lower, clip, 1.25).is_none());
 }
 
 unsafe extern "system" fn title_drag_proc(
@@ -130,6 +166,15 @@ unsafe extern "system" fn title_drag_proc(
             let mut cursor = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
             if unsafe { ScreenToClient(window, &mut cursor) }.as_bool() {
                 let position = gpui::point(gpui::px(cursor.x as f32), gpui::px(cursor.y as f32));
+                let in_tab = TITLE_TAB_AREAS.with(|areas| {
+                    areas.borrow().get(&(window.0 as isize)).is_some_and(|areas| {
+                        areas.iter().any(|bounds| bounds.contains(&position))
+                    })
+                });
+                // Only visible tab slots claim the top strip as client input.
+                if in_tab {
+                    return LRESULT(HTCLIENT as isize);
+                }
                 let in_caption = TITLE_DRAG_AREAS.with(|areas| {
                     areas.borrow().get(&(window.0 as isize)).is_some_and(|areas| {
                         areas.iter().flatten().any(|bounds| bounds.contains(&position))
@@ -152,6 +197,7 @@ unsafe extern "system" fn title_drag_proc(
                 }
             });
             TITLE_DRAG_AREAS.with(|areas| areas.borrow_mut().remove(&(window.0 as isize)));
+            TITLE_TAB_AREAS.with(|areas| areas.borrow_mut().remove(&(window.0 as isize)));
             let _ = unsafe { RemoveWindowSubclass(window, Some(title_drag_proc), id) };
         }
         _ => {}
@@ -1548,7 +1594,8 @@ pub fn shell_icon(path: &Path, is_dir: bool, size: u32) -> Option<Arc<RenderImag
         return cached;
     }
 
-    let icon = load_shell_icon(path, is_dir, size);
+    let icon = load_shell_icon(path, is_dir, size)
+        .map(|icon| if size < 128 { fit_render_image(icon, size) } else { icon });
     if let Ok(mut cache) = icon_cache().lock() {
         if cache.len() >= 160 {
             cache.clear();
@@ -1571,7 +1618,7 @@ pub fn cached_shell_icon(path: &Path, is_dir: bool, size: u32) -> Option<Arc<Ren
 }
 
 fn icon_size_bucket(size: u32) -> u32 {
-    if size >= 64 { 64 } else if size >= 28 { 28 } else { 0 }
+    size.min(128)
 }
 
 fn icon_cache() -> &'static Mutex<IconCache> {
@@ -1634,12 +1681,10 @@ fn load_shell_icon(path: &Path, is_dir: bool, size: u32) -> Option<Arc<RenderIma
                 return None;
             }
 
-            let candidates: &[u32] = if size >= 64 {
-                &[SHIL_JUMBO, SHIL_EXTRALARGE, SHIL_LARGE]
-            } else if size >= 28 {
-                &[SHIL_EXTRALARGE, SHIL_LARGE]
-            } else {
-                &[SHIL_LARGE]
+            let candidates: &[u32] = match size {
+                0..=16 => &[SHIL_SMALL, SHIL_LARGE, SHIL_EXTRALARGE],
+                17..=48 => &[SHIL_EXTRALARGE, SHIL_LARGE, SHIL_SMALL],
+                _ => &[SHIL_JUMBO, SHIL_EXTRALARGE, SHIL_LARGE],
             };
 
             for image_list_type in candidates {
@@ -1682,10 +1727,64 @@ fn hicon_to_image(icon: HICON) -> Option<Arc<RenderImage>> {
     }
 }
 
+/// Resample at the display's pixel size. Premultiplying alpha during
+/// filtering preserves the edges of transparent icons and thumbnails.
+pub(crate) fn fit_render_image(image: Arc<RenderImage>, edge: u32) -> Arc<RenderImage> {
+    let dimensions = image.size(0);
+    let (width, height) = (dimensions.width.0 as u32, dimensions.height.0 as u32);
+    if width.max(height) <= edge { return image; }
+    let Some(pixels) = image.as_bytes(0) else { return image };
+    let mut source = image::Rgba32FImage::new(width, height);
+    for (sample, pixel) in source.pixels_mut().zip(pixels.chunks_exact(4)) {
+        let alpha = f32::from(pixel[3]) / 255.;
+        *sample = image::Rgba([
+            f32::from(pixel[0]) / 255. * alpha,
+            f32::from(pixel[1]) / 255. * alpha,
+            f32::from(pixel[2]) / 255. * alpha,
+            alpha,
+        ]);
+    }
+    let scale = f64::from(edge.max(1)) / f64::from(width.max(height));
+    let width = (f64::from(width) * scale).round().max(1.) as u32;
+    let height = (f64::from(height) * scale).round().max(1.) as u32;
+    let filtered = image::imageops::resize(&source, width, height, image::imageops::FilterType::Lanczos3);
+    let mut fitted = image::RgbaImage::new(width, height);
+    for (pixel, sample) in fitted.pixels_mut().zip(filtered.pixels()) {
+        let alpha = sample[3];
+        if alpha > 0. {
+            *pixel = image::Rgba([
+                (sample[0] / alpha * 255.).round() as u8,
+                (sample[1] / alpha * 255.).round() as u8,
+                (sample[2] / alpha * 255.).round() as u8,
+                (alpha * 255.).round() as u8,
+            ]);
+        }
+    }
+    Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(fitted)]))
+}
+
+#[test]
+fn compact_icons_preserve_aspect_ratio_and_transparent_edges() {
+    let pixels = image::RgbaImage::from_fn(48, 24, |x, _| {
+        if x < 24 { image::Rgba([255, 80, 0, 255]) } else { image::Rgba([0, 0, 0, 0]) }
+    });
+    let source = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(pixels)]));
+    for (edge, height) in [(22, 11), (33, 17)] {
+        let fitted = fit_render_image(source.clone(), edge);
+        let size = fitted.size(0);
+        assert_eq!((size.width.0 as u32, size.height.0 as u32), (edge, height));
+        let bytes = fitted.as_bytes(0).unwrap();
+        assert!(bytes.chunks_exact(4).any(|p| p[3] == 0));
+        assert!(bytes.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255 && p[0] >= 254));
+    }
+}
+
 /// Miniatura nativa del shell. Devuelve píxeles BGRA listos para GPUI.
 pub fn shell_thumbnail(path: &Path, size: u32) -> Option<Arc<RenderImage>> {
     let _shell_guard = shell_com_lock().lock().ok();
-    shell_item_image(path, size, SIIGBF(SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0))
+    let flags = if size < 128 { SIIGBF_RESIZETOFIT }
+        else { SIIGBF(SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0) };
+    shell_item_image(path, size, flags)
 }
 
 fn shell_item_image(path: &Path, size: u32, flags: SIIGBF) -> Option<Arc<RenderImage>> {

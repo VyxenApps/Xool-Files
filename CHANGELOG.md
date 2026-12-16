@@ -2,6 +2,11 @@
 
 Created by **Vyxen Apps**. [VyxenApps on GitHub](https://github.com/VyxenApps)
 
+## 0.1.1
+
+- Improved inline filename selection contrast in Ayu Mirage.
+- Added a [Xool Files repository link](https://github.com/VyxenApps/Xool-Files) in **About**.
+
 ## 0.1.0
 
 - Windows file manager with tabs, split panes, multiple folder views, and session restore.

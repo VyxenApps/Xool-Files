@@ -40,7 +40,107 @@ pub fn is_dark(settings: &Settings) -> bool {
     }
 }
 
+fn use_redesigned_neutral(settings: &Settings) -> bool {
+    // Explicit Dark uses the original colors. System retains the redesigned
+    // palettes in both Windows appearances, independently of Explicit Dark.
+    matches!(settings.theme, ThemeMode::Light | ThemeMode::System)
+}
+
+pub(crate) fn theme_accent_rgb(settings: &Settings, accent: Accent) -> u32 {
+    if use_redesigned_neutral(settings) { accent.redesigned_rgb() } else { accent.rgb() }
+}
+
 pub fn palette(settings: &Settings) -> Palette {
+    if use_redesigned_neutral(settings) {
+        redesigned_neutral_palette(settings)
+    } else {
+        original_palette(settings)
+    }
+}
+
+fn redesigned_neutral_palette(settings: &Settings) -> Palette {
+    let dark = is_dark(settings);
+    let accent = settings.accent.redesigned_rgb();
+    // En superficies claras el acento puro pierde contraste; se asienta un
+    // paso hacia la tinta. En oscuro se mantiene vivo.
+    let accent = if dark { accent } else { darken(accent, 0.14) };
+    let accent_color = rgb(accent);
+    let accent_soft = rgba((accent << 8) | if dark { 0x28 } else { 0x22 });
+    let accent_faint = rgba((accent << 8) | if dark { 0x13 } else { 0x0f });
+    let accent_fg = rgb(accent_foreground(accent));
+
+    if dark {
+        // --- Grafito ---
+        // Negro neutro, planos apilados en pasos pequeños y un único acento.
+        let palette = Palette {
+            bg: rgb(0x141416),
+            panel: rgb(0x1a1a1d),
+            panel_soft: rgb(0x1e1e21),
+            sidebar: rgb(0x0f0f11),
+            card: rgb(0x1f1f23),
+            card_hover: rgb(0x27272c),
+            border: rgb(0x303035),
+            border_soft: rgb(0x232327),
+            text: rgb(0xebebed),
+            muted: rgb(0x9c9ca4),
+            dim: rgb(0x6b6b73),
+            accent: accent_color,
+            accent_hover: rgb(lighten(accent, 0.10)),
+            accent_soft,
+            accent_faint,
+            accent_fg,
+            danger: rgb(0xe0675c),
+            danger_soft: rgba(0xe0675c1f),
+            success: rgb(0x74bf8d),
+            selection: rgba(0xffffff14),
+            overlay: rgba(0x08080ad9),
+            input: rgb(0x1a1a1d),
+            titlebar: rgb(0x0f0f11),
+            toolbar: rgb(0x141416),
+        };
+        palette
+    } else {
+        // --- Blanco neutro ---
+        // Papel blanco, grises fríos y el acento como única tinta de color.
+        Palette {
+            bg: rgb(0xffffff),
+            panel: rgb(0xffffff),
+            panel_soft: rgb(0xf6f6f7),
+            sidebar: rgb(0xf7f7f8),
+            card: rgb(0xffffff),
+            card_hover: rgb(0xf0f0f2),
+            border: rgb(0xe2e2e6),
+            border_soft: rgb(0xededf0),
+            text: rgb(0x1b1b1e),
+            muted: rgb(0x67676f),
+            dim: rgb(0x9a9aa2),
+            accent: accent_color,
+            accent_hover: rgb(darken(accent, 0.10)),
+            accent_soft,
+            accent_faint,
+            accent_fg,
+            danger: rgb(0xc0443f),
+            danger_soft: rgba(0xc0443f1a),
+            success: rgb(0x2f8a60),
+            selection: rgba(0x0000000d),
+            overlay: rgba(0x1a1a1eb8),
+            input: rgb(0xf6f6f7),
+            titlebar: rgb(0xfbfbfc),
+            toolbar: rgb(0xffffff),
+        }
+    }
+}
+
+/// Texto legible sobre un relleno de acento, sin adivinar por nombre.
+fn accent_foreground(hex: u32) -> u32 {
+    let r = ((hex >> 16) & 0xff) as f32 / 255.;
+    let g = ((hex >> 8) & 0xff) as f32 / 255.;
+    let b = (hex & 0xff) as f32 / 255.;
+    let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if luminance > 0.55 { 0x1b1712 } else { 0xffffff }
+}
+
+fn original_palette(settings: &Settings) -> Palette {
     let dark = is_dark(settings);
     let accent = settings.accent.rgb();
     let accent_color = rgb(accent);
@@ -150,6 +250,11 @@ pub fn palette(settings: &Settings) -> Palette {
     }
 }
 
+/// Overrides only the text selection painted by the inline rename input.
+pub(crate) fn rename_selection_background(settings: &Settings) -> Option<Rgba> {
+    (settings.theme == ThemeMode::AyuMirage).then(|| rgb(0x335586))
+}
+
 /// Aplica la paleta de Xool Files a los componentes de `gpui-component` (campos de
 /// texto, cursor, selección y menús) para que no se queden con los colores
 /// oscuros genéricos de la librería.
@@ -162,7 +267,7 @@ pub fn apply_component_theme(settings: &Settings, cx: &mut gpui::App) {
     c.border = p.border.into();
     c.input = p.input.into();
     c.caret = p.accent.into();
-    c.selection = p.selection.into();
+    c.selection = if use_redesigned_neutral(settings) { p.accent_soft } else { p.selection }.into();
     c.muted = p.panel_soft.into();
     c.muted_foreground = p.dim.into();
     c.accent = p.accent.into();
@@ -215,4 +320,54 @@ fn darken(hex: u32, amount: f32) -> u32 {
     let b = (hex & 0xff) as f32;
     let mix = |v: f32| (v * (1.0 - amount)).round() as u32;
     (mix(r) << 16) | (mix(g) << 8) | mix(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ayu_inline_rename_selection_is_blue_and_keeps_the_list_palette() {
+        let mut settings = Settings::default();
+        settings.theme = ThemeMode::AyuMirage;
+        assert!(rename_selection_background(&settings) == Some(rgb(0x335586)));
+        assert!(palette(&settings).selection == rgb(0x343e50));
+        for theme in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::System,
+            ThemeMode::MidnightSlate, ThemeMode::Cherry] {
+            settings.theme = theme;
+            assert!(rename_selection_background(&settings).is_none());
+        }
+    }
+
+    #[test]
+    fn explicit_dark_uses_original_palette_and_selected_accent() {
+        let mut settings = Settings::default();
+        settings.theme = ThemeMode::Dark;
+        settings.accent = Accent::Blue;
+        let p = palette(&settings);
+        assert!(p.bg == rgb(0x1e1f22));
+        assert!(p.sidebar == rgb(0x1e1f22) && p.toolbar == rgb(0x1e1f22));
+        assert!(p.titlebar == rgb(0x18191c) && p.card == rgb(0x232428));
+        assert!(p.border == rgb(0x2f3135) && p.text == rgb(0xdcdde0));
+        assert!(p.accent == rgb(0x6ea8fe) && p.selection == rgba(0x6ea8fe24));
+        assert_eq!(theme_accent_rgb(&settings, settings.accent), 0x6ea8fe);
+    }
+
+    #[test]
+    fn other_themes_keep_their_own_palettes() {
+        let mut settings = Settings::default();
+        for (theme, base) in [
+            (ThemeMode::Light, 0xffffff),
+            (ThemeMode::MidnightSlate, 0x181d23),
+            (ThemeMode::AyuMirage, 0x1f2430),
+            (ThemeMode::Cherry, 0x2c222c),
+        ] {
+            settings.theme = theme;
+            assert!(palette(&settings).bg == rgb(base));
+        }
+        settings.theme = ThemeMode::System;
+        assert!(use_redesigned_neutral(&settings));
+        assert!(palette(&settings).bg == rgb(if is_dark(&settings) { 0x141416 } else { 0xffffff }));
+        assert_eq!(theme_accent_rgb(&settings, settings.accent), settings.accent.redesigned_rgb());
+    }
 }

@@ -1,7 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod archives;
+mod breadcrumb_layout;
 mod drag_object;
+mod file_click;
 mod fs_model;
 mod image_edits;
 mod media;
@@ -93,11 +96,16 @@ fn shortcut_bindings(settings: &settings::Settings) -> Vec<KeyBinding> {
 struct XoolAssets;
 
 const ICON_ASSETS: &[(&str, &[u8])] = &[
+    ("icons/status-folder-outline.svg", include_bytes!("../assets/status-folder-outline.svg")),
+    ("icons/status-file-outline.svg", include_bytes!("../assets/status-file-outline.svg")),
     ("icons/image-convert.svg", include_bytes!("../assets/image-convert.svg")),
     ("icons/image-resize.svg", include_bytes!("../assets/image-resize.svg")),
+    ("icons/archive-zoom-out.svg", include_bytes!("../assets/archive-zoom-out.svg")),
+    ("icons/archive-zoom-in.svg", include_bytes!("../assets/archive-zoom-in.svg")),
     ("icons/image-mirror-horizontal.svg", include_bytes!("../assets/image-mirror-horizontal.svg")),
     ("icons/image-mirror-vertical.svg", include_bytes!("../assets/image-mirror-vertical.svg")),
     ("icons/xool-files.png", include_bytes!("../assets/xool-files-preview.png")),
+    ("icons/github-mark.svg", include_bytes!("../assets/github-mark.svg")),
     ("icons/nav-back.svg", include_bytes!("../assets/nav-back.svg")),
     ("icons/tab-close.svg", include_bytes!("../assets/tab-close.svg")),
     ("icons/nav-forward.svg", include_bytes!("../assets/nav-forward.svg")),
@@ -106,6 +114,13 @@ const ICON_ASSETS: &[(&str, &[u8])] = &[
     ("icons/toolbar-view-details.svg", include_bytes!("../assets/toolbar-view-details.svg")),
     ("icons/toolbar-view-grid.svg", include_bytes!("../assets/toolbar-view-grid.svg")),
     ("icons/toolbar-settings.svg", include_bytes!("../assets/toolbar-settings.svg")),
+    ("icons/toolbar-address-history.svg", include_bytes!("../assets/toolbar-address-history.svg")),
+    ("icons/toolbar-address-edit.svg", include_bytes!("../assets/toolbar-address-edit.svg")),
+    ("icons/toolbar-sort.svg", include_bytes!("../assets/toolbar-sort.svg")),
+    ("icons/toolbar-sort-desc.svg", include_bytes!("../assets/toolbar-sort-desc.svg")),
+    ("icons/toolbar-sort-asc.svg", include_bytes!("../assets/toolbar-sort-asc.svg")),
+    ("icons/toolbar-split.svg", include_bytes!("../assets/toolbar-split.svg")),
+    ("icons/toolbar-preview.svg", include_bytes!("../assets/toolbar-preview.svg")),
     ("icons/settings-gear.svg", include_bytes!("../assets/settings-gear.svg")),
     ("icons/settings-sidebar.svg", include_bytes!("../assets/settings-sidebar.svg")),
     ("icons/sidebar-heading-favorites.svg", include_bytes!("../assets/sidebar-heading-favorites.svg")),
@@ -134,6 +149,12 @@ impl gpui::AssetSource for XoolAssets {
 mod i18n;
 
 fn main() {
+    let mut args = std::env::args_os().skip(1);
+    let option = args.next();
+    if option.as_deref() == Some(std::ffi::OsStr::new(shell_menu::WORKER_ARG)) {
+        shell_menu::run_worker();
+        return;
+    }
     std::panic::set_hook(Box::new(|info| {
         if let Some(path) = settings::settings_path() {
             let log = path.with_file_name("last-error.log");
@@ -142,8 +163,6 @@ fn main() {
                 std::backtrace::Backtrace::force_capture()));
         }
     }));
-    let mut args = std::env::args_os().skip(1);
-    let option = args.next();
     let temporary = option.as_deref() == Some(std::ffi::OsStr::new("--new-window"));
     let folder = args.next();
     let startup_folder = if temporary || option.as_deref() == Some(std::ffi::OsStr::new("--open-folder")) {

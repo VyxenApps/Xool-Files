@@ -36,19 +36,39 @@ use crate::thumbs::PreviewContent;
 #[path = "workspace_panel.rs"]
 mod workspace_panel;
 
-const PANE_TABBAR_HEIGHT: f32 = 34.0;
-const TITLEBAR_LEFT_PADDING: f32 = 5.;
-const TITLEBAR_RIGHT_PADDING: f32 = 7.;
-const TITLEBAR_PANEL_BUTTON: f32 = 28.;
-const TITLEBAR_WORKSPACE_SLOT: f32 = 31.;
-const TITLEBAR_DRAG_SPACER: f32 = 28.;
-const TITLEBAR_HISTORY_BUTTON: f32 = 30.;
-const TITLEBAR_HISTORY_GAP: f32 = 4.;
-const WINDOW_CONTROL_WIDTH: f32 = 46.;
-pub(crate) const TITLEBAR_HEIGHT: f32 = 40.0;
-pub(crate) const TOOLBAR_HEIGHT: f32 = 52.0;
-const GRID_SPACING: f32 = 5.0;
-const COMMAND_BAR_HEIGHT: f32 = 32.0;
+const PANE_TABBAR_HEIGHT: f32 = 36.0;
+const TITLEBAR_LEFT_PADDING: f32 = 4.;
+const TITLEBAR_RIGHT_PADDING: f32 = 6.;
+const TITLEBAR_PANEL_BUTTON: f32 = 26.;
+const TITLEBAR_WORKSPACE_SLOT: f32 = 28.;
+const TITLEBAR_DRAG_SPACER: f32 = 24.;
+const TITLEBAR_HISTORY_BUTTON: f32 = 26.;
+const TITLEBAR_HISTORY_GAP: f32 = 3.;
+const WINDOW_CONTROL_WIDTH: f32 = 44.;
+pub(crate) const TITLEBAR_HEIGHT: f32 = 42.0;
+pub(crate) const TOOLBAR_HEIGHT: f32 = 48.0;
+const TOOLBAR_SCALE: f32 = TOOLBAR_HEIGHT / 44.;
+const TOOLBAR_EDGE_INSET: f32 = 14.;
+const TOOLBAR_CONTROL_GAP: f32 = 8.;
+const TOOLBAR_LABEL_SIZE: f32 = 11.5;
+const GRID_SPACING: f32 = 4.0;
+const FILE_LIST_GUTTER: f32 = 8.;
+const FILE_ROW_INSET: f32 = 14.;
+const DETAIL_TEXT_INSET: f32 = 8.;
+
+fn light_translucent(settings: &Settings) -> bool {
+    settings.translucent_background && !theme::is_dark(settings)
+}
+
+fn file_view_text_colors(settings: &Settings, p: &Colors) -> Colors {
+    if light_translucent(settings) {
+        let ink = rgb(0x101012);
+        Colors { text: ink, dim: ink, ..*p }
+    } else {
+        *p
+    }
+}
+const COMMAND_BAR_HEIGHT: f32 = 28.0;
 pub(crate) const STATUSBAR_HEIGHT: f32 = 34.0;
 
 const UI_FONT: &str = "Segoe UI";
@@ -64,9 +84,12 @@ fn global_drag_layer(cx: &mut Context<XoolFiles>) -> AnyElement {
         |_, _, _| {},
         move |_, _, window, _cx| {
             let down_entity = entity.clone();
-            window.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
                 if phase == DispatchPhase::Capture {
-                    let _ = down_entity.update(cx, XoolFiles::cancel_pending_context_menu);
+                    let _ = down_entity.update(cx, |this, cx| {
+                        this.cancel_pending_context_menu(cx);
+                        this.note_file_view_mouse_down(event.button);
+                    });
                 }
             });
 
@@ -220,8 +243,22 @@ pub fn render(
     let p = theme::palette(&app.settings);
     let translucent = app.settings.translucent_background;
     let background_image = app.background_image.clone().filter(|_| translucent);
-    let tint = Rgba { a: f32::from(app.settings.background_tint) / 100., ..p.bg };
-    let frame = if translucent {
+    // El fondo translucido usa el color del original, sin alterar la paleta normal.
+    let tint_base = match app.settings.theme {
+        ThemeMode::MidnightSlate => 0x181d23,
+        ThemeMode::AyuMirage => 0x1f2430,
+        ThemeMode::Cherry => 0x2c222c,
+        ThemeMode::Dark => 0x1e1f22,
+        ThemeMode::System if theme::is_dark(&app.settings) => 0x1e1f22,
+        ThemeMode::Light | ThemeMode::System => 0xf3f3f5,
+    };
+    let tint = Rgba { a: f32::from(app.settings.background_tint) / 100., ..rgb(tint_base) };
+    let light_glass = light_translucent(&app.settings);
+    let frame = if light_glass {
+        // Keep the controls easy to read while allowing the file pane to blur.
+        let glass_panel = rgba(0xffffffed);
+        Colors { titlebar: glass_panel, toolbar: glass_panel, sidebar: glass_panel, ..p }
+    } else if translucent {
         Colors {
             titlebar: Rgba { a: 0.42, ..p.titlebar },
             toolbar: Rgba { a: 0.26, ..p.toolbar },
@@ -243,6 +280,7 @@ pub fn render(
     let (files_left, files_w) = app.files_area(window);
     let title_h = titlebar_height(app, window);
     let (above, below) = status_bar_insets(app);
+    let toolbar_width = (vw - sidebar_w - workspace_w).max(0.);
     let toolbar_bottom = title_h + above + TOOLBAR_HEIGHT;
     let panes_h = (vh - toolbar_bottom - command_bar_height(app) - below).max(0.0);
 
@@ -309,7 +347,7 @@ pub fn render(
                 .child(img(image).size_full().object_fit(ObjectFit::Cover))
                 .child(div().absolute().top(px(0.)).left(px(0.)).size_full().bg(tint))))
         .child(titlebar(app, files_left, files_w, &frame, window, cx))
-        .when(app.settings.status_bar_above, |root| root.child(status_bar(app, &frame, vw, cx)));
+        .when(app.settings.status_bar_above, |root| root.child(status_bar(app, &frame, vw, window, cx)));
 
     let mut body = div()
         .flex()
@@ -328,7 +366,7 @@ pub fn render(
 
     let mut content = div().flex().flex_col().flex_1().min_w(px(0.)).min_h(px(0.));
 
-    content = content.child(toolbar(app, &frame, (vw - sidebar_w - workspace_w).max(0.), window, cx));
+    content = content.child(toolbar(app, &frame, toolbar_width, window, cx));
 
     if app.settings.command_bar {
         content = content.child(command_bar(app, &p, cx));
@@ -338,7 +376,11 @@ pub fn render(
     let mut panes_area = div().flex().flex_1().min_h(px(0.)).w_full();
     if show_preview {
         let left = app.settings.preview_left;
-        let preview_colors = if translucent { Colors { panel: Rgba { a: 0.38, ..p.panel }, ..p } } else { p };
+        let preview_colors = if light_glass {
+            Colors { panel: frame.sidebar, ..p }
+        } else if translucent {
+            Colors { panel: Rgba { a: 0.38, ..p.panel }, ..p }
+        } else { p };
         let preview = div().h_full().flex_shrink_0().child(preview_panel(app, &preview_colors, cx)).with_animation(
             ("preview-panel-in", left as usize),
             Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
@@ -368,7 +410,7 @@ pub fn render(
     }
     root = root.child(body);
     if !app.settings.status_bar_above {
-        root = root.child(status_bar(app, &frame, vw, cx));
+        root = root.child(status_bar(app, &frame, vw, window, cx));
     }
 
     if let Some(bounds) = app.marquee.as_ref().and_then(|drag| drag.bounds) {
@@ -402,14 +444,17 @@ pub fn render(
         root = root.child(menu_backdrop(&p, cx));
         root = root.child(view_menu_popup(app, &p, vw, vh, title_h, cx));
     } else if app.address_history_open {
-        let popup_left = if show_sidebar && !app.settings.sidebar_right {
-            sidebar_w + 139.0
-        } else {
-            143.0
-        };
+        let toolbar_left = if app.settings.sidebar_right { 0. } else { sidebar_w }
+            + if app.settings.workspaces.right { 0. } else { workspace_w };
+        let address_left = toolbar_units(TOOLBAR_EDGE_INSET
+            + if toolbar_shows_navigation(toolbar_width) { 124. + TOOLBAR_CONTROL_GAP } else { 0. });
+        let popup_left = toolbar_left + address_left;
         let (popup_left, popup_w) = app.address_bounds
             .map(|b| (f32::from(b.origin.x), f32::from(b.size.width)))
-            .unwrap_or((popup_left, (vw - popup_left - 360.0).max(140.0)));
+            .unwrap_or_else(|| {
+                let remaining = (toolbar_width - address_left).max(0.);
+                (popup_left, (remaining - toolbar_units(360.)).max(toolbar_units(140.)).min(remaining))
+            });
         root = root.child(address_history_backdrop(toolbar_bottom, cx));
         root = root.child(address_history_popup(app, &p, popup_left, popup_w, toolbar_bottom, cx));
     }
@@ -452,19 +497,20 @@ fn titlebar(app: &XoolFiles, files_left: f32, files_w: f32, p: &Colors, window: 
     };
     let mut bar = div()
         .id("titlebar")
+        .relative()
         .h(px(titlebar_height(app, window)))
         .w_full()
         .flex_shrink_0()
         .flex()
         .items_center()
         .bg(p.titlebar)
-        .border_b_1()
-        .border_color(p.border_soft)
+        .child(canvas(|_, window, _| platform::clear_title_tab_areas(window), |_, _, _, _| {})
+            .absolute().top(px(0.)).left(px(0.)).size(px(1.)))
         .child(div().flex().items_center().flex_shrink_0().pl(px(TITLEBAR_LEFT_PADDING)).pr(px(TITLEBAR_RIGHT_PADDING))
             .when(button_progress > 0., |group| {
                 group.child(div().w(px(TITLEBAR_WORKSPACE_SLOT * button_progress)).h(px(TITLEBAR_PANEL_BUTTON)).flex_shrink_0()
                     .overflow_hidden().flex().opacity(button_progress)
-                    .child(div().id("titlebar-workspace-toggle").size(px(TITLEBAR_PANEL_BUTTON)).flex_shrink_0().rounded(px(6.))
+                    .child(div().id("titlebar-workspace-toggle").size(px(TITLEBAR_PANEL_BUTTON)).flex_shrink_0().rounded(px(5.))
                     .flex().items_center().justify_center().cursor_pointer()
                     .text_color(workspace_color)
                     .hover(|style| style.bg(p.card_hover).text_color(p.text))
@@ -474,9 +520,9 @@ fn titlebar(app: &XoolFiles, files_left: f32, files_w: f32, p: &Colors, window: 
                     .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(workspace_hint).build(window, cx))
                     .child(glyph_inherit("icons/settings-workspaces.svg", 16.))))
             })
-            .child(div().id("titlebar-sidebar-toggle").size(px(TITLEBAR_PANEL_BUTTON)).flex_shrink_0().rounded(px(6.))
+            .child(div().id("titlebar-sidebar-toggle").size(px(TITLEBAR_PANEL_BUTTON)).flex_shrink_0().rounded(px(5.))
                 .flex().items_center().justify_center().cursor_pointer()
-                .text_color(if app.settings.sidebar_visible { p.accent } else { p.muted })
+                .text_color(if app.settings.sidebar_visible { p.muted } else { p.dim })
                 .hover(|style| style.bg(p.card_hover).text_color(p.text))
                 .on_click(cx.listener(|this: &mut XoolFiles, _: &ClickEvent, _, cx| {
                     this.toggle_sidebar(cx);
@@ -515,7 +561,7 @@ fn titlebar(app: &XoolFiles, files_left: f32, files_w: f32, p: &Colors, window: 
     } else {
         let first_pane = app.pane_layout.first_pane();
         let strip = pane_tab_buttons(div().id("titlebar-tab-strip")
-            .min_w(px(0.)).h_full().flex().items_center()
+            .min_w(px(0.)).h_full().flex().items_start()
             .gap(px(if app.settings.flush_tabs_when_maximized && is_max { 0. } else { TAB_GAP })).flex_shrink()
             .overflow_x_scroll()
             .track_scroll(&app.panes[first_pane].tab_scroll)
@@ -523,14 +569,14 @@ fn titlebar(app: &XoolFiles, files_left: f32, files_w: f32, p: &Colors, window: 
         tabs = tabs.child(strip);
 
         tabs = tabs.child(
-            div().id("top-tab-new").w(px(25.)).h(px(25.)).flex_shrink_0().ml(px(2.))
-                .flex().items_center().justify_center().rounded(px(6.)).text_color(p.dim)
+            div().id("top-tab-new").w(px(28.)).h(px(28.)).flex_shrink_0().ml(px(4.))
+                .flex().items_center().justify_center().rounded(px(7.)).text_color(p.muted)
                 .hover(|style| style.bg(p.card_hover).text_color(p.text)).cursor_pointer()
                 .on_click(cx.listener(move |this: &mut XoolFiles, _: &ClickEvent, window, cx| {
                     if this.active_pane != first_pane { this.activate_pane(first_pane, window, cx); }
                     this.new_tab(window, cx);
                 }))
-                .child(glyph("\u{E710}", 10., p.dim)),
+                .child(centered_tab_plus(11.)),
         );
 
         tabs = tabs.child(
@@ -596,7 +642,11 @@ fn titlebar(app: &XoolFiles, files_left: f32, files_w: f32, p: &Colors, window: 
                 if this.request_window_close(window, cx) { window.remove_window(); }
             }),
         ));
-    bar.into_any_element()
+    // Paint across the tabs without taking space from their clickable slots.
+    let divider = p.border_soft;
+    bar.child(canvas(|_, _, _| {}, move |bounds, _, window, _| {
+        window.paint_quad(gpui::fill(bounds, divider));
+    }).absolute().bottom(px(0.)).left(px(0.)).right(px(0.)).h(px(1.))).into_any_element()
 }
 
 fn tab_location_icon(app: &XoolFiles, path: &std::path::Path, color: Rgba) -> AnyElement {
@@ -652,9 +702,9 @@ fn recently_closed_popup(app: &XoolFiles, p: &Colors, width: f32, height: f32, t
     popup_in(panel, "closed-tabs-enter", move |panel, slide| panel.top(px(top - slide)))
 }
 
-const TAB_HEIGHT: f32 = 31.;
-pub(crate) const TAB_WIDTH: f32 = 160.;
-pub(crate) const TAB_GAP: f32 = 2.;
+const TAB_HEIGHT: f32 = 35.;
+pub(crate) const TAB_WIDTH: f32 = 176.;
+pub(crate) const TAB_GAP: f32 = 6.;
 
 fn mix_tab_color(base: Rgba, tint: Rgba, strength: f32) -> Rgba {
     let mix = |base: f32, tint: f32| base + (tint - base) * strength;
@@ -667,18 +717,40 @@ fn mix_tab_color(base: Rgba, tint: Rgba, strength: f32) -> Rgba {
 }
 
 fn apply_active_tab_gradient<T: Styled>(
-    tab: T, p: &Colors, prefs: crate::settings::TabGradient,
+    tab: T, p: &Colors, prefs: crate::settings::TabGradient, settings: &Settings,
 ) -> T {
-    let strength = [0.24, 0.40, 0.58][prefs.intensity];
+    let (base, accent, levels, soft_border, solid_border) = if settings.translucent_background {
+        // Use the original opaque tab base and accent mix above the translucent frame.
+        let base = rgb(match settings.theme {
+            ThemeMode::MidnightSlate => 0x1c222a,
+            ThemeMode::AyuMirage => 0x252a36,
+            ThemeMode::Cherry => 0x342732,
+            _ if theme::is_dark(settings) => 0x232428,
+            _ => 0xffffff,
+        });
+        let accent_rgb = theme::theme_accent_rgb(settings, settings.accent);
+        let accent = rgb(accent_rgb);
+        (
+            base, accent, [0.24, 0.40, 0.58],
+            rgba((accent_rgb << 8) | 0x2a),
+            mix_tab_color(base, accent, 0.72),
+        )
+    } else {
+        (
+            p.toolbar, p.accent, [0.12, 0.24, 0.40],
+            p.border_soft, mix_tab_color(p.panel, p.accent, 0.45),
+        )
+    };
+    let strength = levels[prefs.intensity];
     let background = gpui::linear_gradient(
         90.,
-        gpui::linear_color_stop(mix_tab_color(p.card, p.accent, strength), 0.),
-        gpui::linear_color_stop(p.card, 1.),
+        gpui::linear_color_stop(mix_tab_color(base, accent, strength), 0.),
+        gpui::linear_color_stop(base, 1.),
     );
     let border = match prefs.border {
         0 => rgba(0x00000000),
-        2 => mix_tab_color(p.card, p.accent, 0.72),
-        _ => p.accent_soft,
+        2 => solid_border,
+        _ => soft_border,
     };
     tab.border_color(border).bg(background)
 }
@@ -703,7 +775,7 @@ fn pane_tab_buttons<E: ParentElement>(
         let mut close_button = prefs.show_tab_close.then(|| {
             div().id(("top-tab-close", tab_id)).size(px(18.)).flex_shrink_0()
                 .flex().items_center().justify_center().rounded(px(4.)).text_color(p.dim)
-                .when(!prefs.tab_close_always, |button| button.opacity(0.)
+                .when(!prefs.tab_close_always && !selected, |button| button.opacity(0.)
                     .group_hover("file-tab", |style| style.opacity(1.)))
                 .hover(|style| style.bg(p.danger_soft).text_color(p.danger))
                 .cursor_pointer()
@@ -723,15 +795,15 @@ fn pane_tab_buttons<E: ParentElement>(
             .flex_shrink_0()
             .flex()
             .items_center()
-            .gap(px(6.))
-            .px(px(8.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(if selected { p.accent_soft } else if active_tab { p.border } else { rgba(0x00000000) })
-            .bg(if selected { p.accent_faint } else if active_tab { p.card } else { p.titlebar })
-            .when(gradient, |tab| apply_active_tab_gradient(tab, p, prefs.tab_gradient))
+            .gap(px(8.))
+            .px(px(12.))
+            .rounded_t(px(9.))
+            .bg(if selected { p.toolbar } else { rgba(0x00000000) })
+            .when(selected, |tab| tab.border_t_1().border_l_1().border_r_1().border_color(p.border_soft))
+            .when(!selected, |tab| tab.border_t_1().border_l_1().border_r_1().border_color(p.border))
+            .when(gradient, |tab| apply_active_tab_gradient(tab, p, prefs.tab_gradient, &app.settings))
             .text_color(if active_tab { p.text } else { p.muted })
-            .when(!gradient, |tab| tab.hover(|style| style.bg(p.card_hover)))
+            .when(!selected, |tab| tab.hover(|style| style.bg(p.card_hover).text_color(p.text)))
             .cursor_pointer()
             .drag_over::<DragTab>({
                 let accent = p.accent_soft;
@@ -762,25 +834,18 @@ fn pane_tab_buttons<E: ParentElement>(
                     cx.stop_propagation();
                 },
             ))
-            .on_click(cx.listener(
-                move |this: &mut XoolFiles, event: &ClickEvent, window, cx| {
-                    if !event.standard_click() {
-                        return;
-                    }
-                    this.switch_tab(pane_index, close_index, window, cx);
-                },
-            ))
             .when(close_left || !prefs.hide_tab_icons, |element| {
                 element.child(div().relative().size(px(18.)).flex_shrink_0()
                     .flex().items_center().justify_center()
                     .when(!prefs.hide_tab_icons && !(close_left && prefs.tab_close_always), |slot| {
                         slot.child(div().when(close_left, |icon| icon.group_hover("file-tab", |style| style.opacity(0.)))
-                            .child(tab_location_icon(app, &tab.path, if active_tab { p.accent } else { p.dim })))
+                            .child(tab_location_icon(app, &tab.path, if active_tab { p.muted } else { p.dim })))
                     })
                     .children(if close_left { close_button.take() } else { None }
                         .map(|button| button.absolute().top(px(0.)).left(px(0.)))))
             })
-            .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD)
+            .child(div().flex_1().min_w(px(0.)).text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
                 .line_clamp(1).text_ellipsis().child(SharedString::from(name)))
             .children(close_button.filter(|_| !close_left));
 
@@ -798,7 +863,16 @@ fn pane_tab_buttons<E: ParentElement>(
             move |element, delta| element.left(px(offset + (1.0 - delta) * 18.0))
                 .opacity(delta * if dragged { 0.25 } else { 1.0 }),
         );
-        tabs = tabs.child(div().id(("tab-slot", tab_id)).w(px(TAB_WIDTH)).h(px(TAB_HEIGHT)).flex_shrink_0()
+        // The face stays 35 px high, but the space above it is clickable.
+        tabs = tabs.child(div().id(("tab-slot", tab_id)).relative().w(px(TAB_WIDTH)).h_full().flex_shrink_0()
+            .flex().flex_col().justify_end().cursor_pointer()
+            .on_click(cx.listener(
+                move |this: &mut XoolFiles, event: &ClickEvent, window, cx| {
+                    if event.standard_click() {
+                        this.switch_tab(pane_index, close_index, window, cx);
+                    }
+                },
+            ))
             .on_drag_move::<DragFiles>(cx.listener(
                 move |this: &mut XoolFiles, event: &gpui::DragMoveEvent<DragFiles>, window, cx| {
                     this.hover_file_drag_tab(tab_id, event.bounds,
@@ -821,7 +895,9 @@ fn pane_tab_buttons<E: ParentElement>(
             .on_drop(cx.listener(move |this: &mut XoolFiles, drag: &DragTab, window, cx| {
                 this.reorder_tab(drag.tab_id, tab_id, window, cx);
             }))
-            .child(animated));
+            .child(animated)
+            .child(canvas(|bounds, window, _| platform::record_title_tab_area(window, bounds), |_, _, _, _| {})
+                .absolute().inset_0()));
     }
     tabs
 }
@@ -842,7 +918,7 @@ fn tab_wheel_listener(pane: usize, cx: &mut Context<XoolFiles>) -> impl Fn(&Scro
 
 fn pane_tab_strip(app: &XoolFiles, pane: usize, padding: f32, p: &Colors, cx: &mut Context<XoolFiles>) -> Div {
     let tabs = pane_tab_buttons(
-        div().id(("pane-tabs-scroll", pane)).flex().items_center().gap(px(TAB_GAP))
+        div().id(("pane-tabs-scroll", pane)).h_full().flex().items_start().gap(px(TAB_GAP))
             .min_w(px(0.)).flex_shrink().overflow_x_scroll().track_scroll(&app.panes[pane].tab_scroll)
             .on_scroll_wheel(tab_wheel_listener(pane, cx)),
         app, pane, p, cx,
@@ -851,8 +927,8 @@ fn pane_tab_strip(app: &XoolFiles, pane: usize, padding: f32, p: &Colors, cx: &m
         .child(tabs)
         .child(div().id(("pane-tab-new", pane)).w(px(25.)).h(px(24.)).ml(px(4.)).flex_shrink_0()
             .flex().items_center().justify_center().cursor_pointer()
-            .rounded(px(4.)).hover(|style| style.bg(p.card_hover))
-            .child(glyph("\u{E710}", 10., p.dim))
+            .rounded(px(3.)).hover(|style| style.bg(p.card_hover))
+            .text_color(p.dim).child(centered_tab_plus(10.))
             .on_click(cx.listener(move |this: &mut XoolFiles, _: &ClickEvent, window, cx| {
                 if this.active_pane != pane { this.activate_pane(pane, window, cx); }
                 this.new_tab(window, cx);
@@ -950,7 +1026,7 @@ fn window_control(
                 window.paint_path(shape, color);
             }
         }).size_full())
-        .into_any_element()
+.into_any_element()
 }
 
 // ---------------------------------------------------------------------------
@@ -986,8 +1062,9 @@ fn sidebar(app: &XoolFiles, p: &Colors, cx: &mut Context<XoolFiles>) -> AnyEleme
         .flex_1()
         .min_h(px(0.))
         .overflow_y_scroll()
-        .px(px(if app.settings.sidebar_icons_only { 6. } else { 9. }))
-        .pb(px(8.));
+        .px(px(6.))
+        .pt(px(6.))
+        .pb(px(10.));
 
     for (index, group) in app.settings.sidebar_groups.iter().copied().enumerate() {
         let only = app.settings.sidebar_icons_only;
@@ -1018,7 +1095,6 @@ fn sidebar(app: &XoolFiles, p: &Colors, cx: &mut Context<XoolFiles>) -> AnyEleme
                             active,
                 &app.settings,
                             p,
-                            |_, _, _| {},
                             cx.listener({
                                 let path = favorite.path.clone();
                                 move |this: &mut XoolFiles, _: &ClickEvent, window, cx| {
@@ -1095,7 +1171,6 @@ fn sidebar(app: &XoolFiles, p: &Colors, cx: &mut Context<XoolFiles>) -> AnyEleme
                         active,
                 &app.settings,
                         p,
-                        location_menu_hover(&item.path, cx),
                         cx.listener({
                             let path = item.path.clone();
                             move |this: &mut XoolFiles, _: &ClickEvent, window, cx| {
@@ -1136,7 +1211,6 @@ fn sidebar(app: &XoolFiles, p: &Colors, cx: &mut Context<XoolFiles>) -> AnyEleme
                             active,
                 &app.settings,
                             p,
-                            location_menu_hover(&drive.path, cx),
                             cx.listener({
                                 let path = drive.path.clone();
                                 move |this: &mut XoolFiles, _: &ClickEvent, window, cx| {
@@ -1158,7 +1232,6 @@ fn sidebar(app: &XoolFiles, p: &Colors, cx: &mut Context<XoolFiles>) -> AnyEleme
                                 .child(div().flex_1().min_w(px(0.)).child(root)));
                             if let Some(Some(children)) = app.sidebar_drive_nodes.get(&drive.path) {
                                 for (child_index, path) in children.iter().enumerate() {
-                                    let on_hover = location_menu_hover(path, cx);
                                     let on_right = sidebar_location_menu(path, cx);
                                     let path = path.clone();
                                     list = list.child(div().id(("sidebar-drive-folder", index * 1000 + child_index))
@@ -1167,7 +1240,6 @@ fn sidebar(app: &XoolFiles, p: &Colors, cx: &mut Context<XoolFiles>) -> AnyEleme
                                         .hover(|row| row.bg(p.card_hover)).when(current == path, |row| row.bg(p.selection))
                                         .child(glyph("\u{E8B7}", 12., p.accent))
                                         .child(div().flex_1().min_w(px(0.)).truncate().text_size(px(11.)).child(folder_name(&path)))
-                                        .on_hover(on_hover)
                                         .on_mouse_down(MouseButton::Right, on_right)
                                         .on_click(cx.listener(move |this: &mut XoolFiles, _: &ClickEvent, window, cx| this.navigate(path.clone(), window, cx))));
                                 }
@@ -1214,15 +1286,15 @@ fn sidebar(app: &XoolFiles, p: &Colors, cx: &mut Context<XoolFiles>) -> AnyEleme
             .when(index > 0 && only, |row| row.border_t_1().border_color(p.border_soft).pt(px(4.)))
             .when(!only, |row| row.child(sidebar_section(
                 match group {
-                    SidebarGroup::Custom(_) => app.settings.sidebar_group_name(group).to_uppercase().into(),
-                    _ => group.heading().into(),
-                },
-                match group {
+                    SidebarGroup::Custom(_) => None,
                     SidebarGroup::Favorites => Some("icons/sidebar-heading-favorites.svg"),
                     SidebarGroup::Quick => Some("icons/sidebar-heading-quick.svg"),
                     SidebarGroup::Drives => Some("icons/sidebar-heading-drives.svg"),
                     SidebarGroup::Recent => Some("icons/sidebar-heading-recent.svg"),
-                    SidebarGroup::Custom(_) => None,
+                },
+                match group {
+                    SidebarGroup::Custom(_) => app.settings.sidebar_group_name(group).to_string().into(),
+                    _ => group.label().into(),
                 },
                 app.settings.sidebar_group_collapsed(group), p,
                 cx.listener(move |this: &mut XoolFiles, _: &ClickEvent, _, cx| this.toggle_sidebar_group(group, cx)))));
@@ -1261,8 +1333,8 @@ fn sidebar(app: &XoolFiles, p: &Colors, cx: &mut Context<XoolFiles>) -> AnyEleme
     let hidden = app.settings.show_hidden;
     let footer = div()
         .flex_shrink_0()
-        .px(px(9.))
-        .py(px(8.))
+        .px(px(if app.settings.sidebar_icons_only { 6. } else { 8. }))
+        .py(px(6.))
         .border_t_1()
         .border_color(p.border_soft)
         .child(
@@ -1270,20 +1342,22 @@ fn sidebar(app: &XoolFiles, p: &Colors, cx: &mut Context<XoolFiles>) -> AnyEleme
                 .id("sidebar-hidden")
                 .h(px(30.))
                 .px(px(8.))
-                .rounded(px(7.))
+                .rounded(px(6.))
                 .flex()
                 .items_center()
                 .gap(px(8.))
                 .text_size(px(11.))
-                .text_color(if hidden { p.accent } else { p.muted })
+                .text_color(if hidden { p.text } else { p.muted })
+                .when(app.settings.sidebar_icons_only, |row| row.justify_center())
                 .hover(|style| style.bg(p.card_hover).text_color(p.text))
+                .cursor_pointer()
                 .on_click(cx.listener(|this: &mut XoolFiles, _: &ClickEvent, _, cx| {
                     this.toggle_hidden(cx);
                 }))
                 .child(glyph(
                     if hidden { "\u{E8F4}" } else { "\u{E8F5}" },
                     12.,
-                    if hidden { p.accent } else { p.muted },
+                    p.muted,
                 ))
                 .when(!app.settings.sidebar_icons_only, |row| row.child(div().flex_1().child(tr("Archivos ocultos", "Hidden files"))).child(switch(hidden, p))),
         );
@@ -1365,13 +1439,11 @@ fn sidebar_saved_location(
     let location = path.to_path_buf();
     let context = if folder { MenuTarget::Sidebar(location.clone()) } else { MenuTarget::SidebarRecentFile(location.clone()) };
     let middle = location.clone();
-    let hover = location_menu_hover(path, cx);
     let image = if folder { platform::default_folder_icon() }
         else { app.recent_icons.get(path).cloned().flatten() };
     sidebar_row(
-        id, if folder { "\u{E8B7}" } else { "\u{E8A5}" }, p.accent,
+        id, if folder { "\u{E8B7}" } else { "\u{E8A5}" }, p.muted,
         image, &folder_name(path), None, active, &app.settings, p,
-        move |hovered, window, cx| { if folder { hover(hovered, window, cx); } },
         cx.listener(move |this: &mut XoolFiles, _: &ClickEvent, window, cx| this.open_location(location.clone(), window, cx)),
         cx.listener(move |this: &mut XoolFiles, event: &MouseDownEvent, window, cx| {
             this.open_context_menu(context.clone(), f32::from(event.position.x), f32::from(event.position.y), window, cx);
@@ -1386,31 +1458,24 @@ fn sidebar_saved_location(
 }
 
 fn sidebar_section(
-    label: SharedString,
     icon: Option<&'static str>,
+    label: SharedString,
     collapsed: bool,
     p: &Colors,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
-    div().id("sidebar-group-heading").h(px(24.)).mt(px(8.)).mb(px(2.)).px(px(8.))
-        .flex().items_center().justify_between().rounded(px(5.))
-        .text_size(px(8.5)).font_weight(FontWeight::SEMIBOLD).text_color(p.dim)
-        .cursor_pointer().hover(|style| style.bg(p.card_hover).text_color(p.text))
-        .when_some(icon, |heading, icon| heading.gap(px(5.))
-            .child(glyph_inherit(icon, 12.)))
-        .child(div().min_w(px(0.)).flex_1().truncate().child(label))
-        .child(glyph_inherit(if collapsed { "\u{E76C}" } else { "\u{E70D}" }, 8.5))
+    div().id("sidebar-group-heading").h(px(26.)).mt(px(10.)).mb(px(3.)).px(px(10.))
+        .flex().items_center().gap(px(8.)).rounded(px(4.))
+        .font_family(UI_FONT).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(p.muted)
+        .cursor_pointer().hover(|style| style.text_color(p.text))
+        .when_some(icon, |heading, icon| heading.child(
+            div().w(px(14.)).flex_shrink_0().flex().items_center().justify_center()
+                .child(glyph_inherit(icon, 13.))))
+        .child(div().min_w(px(0.)).truncate().child(label))
+        .child(div().flex_1())
+        .child(glyph_inherit(if collapsed { "\u{E76C}" } else { "\u{E70D}" }, 8.))
         .on_click(on_click)
         .into_any_element()
-}
-
-fn location_menu_hover(
-    path: &std::path::Path, cx: &mut Context<XoolFiles>,
-) -> impl Fn(&bool, &mut Window, &mut gpui::App) + 'static {
-    let path = path.to_path_buf();
-    cx.listener(move |this: &mut XoolFiles, hovered: &bool, window, cx| {
-        this.hover_location_context_menu(&path, *hovered, window, cx);
-    })
 }
 
 fn sidebar_location_menu(
@@ -1436,7 +1501,6 @@ fn sidebar_row(
     active: bool,
     settings: &Settings,
     p: &Colors,
-    on_hover: impl Fn(&bool, &mut Window, &mut gpui::App) + 'static,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
     on_right: impl Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
     on_middle: impl Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
@@ -1445,21 +1509,20 @@ fn sidebar_row(
     let tooltip = label.to_string();
     div()
         .id(id)
+        .relative()
         .h(px(settings.sidebar_row_height()))
         .when(only, |row| row.justify_center().tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)))
-        .px(px(8.))
-        .rounded(px(7.))
+        .px(px(10.))
         .flex()
         .items_center()
-        .gap(px(9.))
+        .gap(px(8.))
         .text_size(px(13.))
         .text_color(if active { p.text } else { p.muted })
-        .when(active, |style| style.bg(p.selection).text_color(p.text))
+        .when(active, |style| style.bg(p.selection))
         .when(!active, |style| {
             style.hover(|style| style.bg(p.card_hover).text_color(p.text))
         })
         .cursor_pointer()
-        .on_hover(on_hover)
         .on_click(on_click)
         .on_mouse_down(MouseButton::Right, on_right)
         .on_mouse_down(MouseButton::Middle, on_middle)
@@ -1489,16 +1552,18 @@ fn sidebar_row(
                     this.child(
                         div()
                             .text_size(px(8.5))
-                            .text_color(p.dim)
+                            .text_color(p.muted)
                             .text_ellipsis()
                             .child(sub),
                     )
                 }),
         ))
-        .when(active && !only, |style| {
-            style.child(div().w(px(3.)).h(px(14.)).rounded(px(2.)).bg(p.accent))
-        })
+        .when(active, |row| row.child(active_rail(p)))
         .into_any_element()
+}
+
+fn active_rail(p: &Colors) -> Div {
+    div().absolute().left(px(0.)).top(px(6.)).bottom(px(6.)).w(px(2.)).bg(p.accent)
 }
 
 fn drive_row(
@@ -1507,7 +1572,6 @@ fn drive_row(
     active: bool,
     settings: &Settings,
     p: &Colors,
-    on_hover: impl Fn(&bool, &mut Window, &mut gpui::App) + 'static,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
     on_right: impl Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
     on_middle: impl Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
@@ -1527,19 +1591,18 @@ fn drive_row(
     };
     div()
         .id(("drive", index))
-        .px(px(8.))
+        .relative()
+        .px(px(10.))
         .min_h(px(settings.sidebar_row_height()))
-        .py(px(if only { 0. } else { 4. }))
+        .py(px(if only { 0. } else { 5. }))
         .when(only, |row| row.justify_center().tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)))
-        .rounded(px(7.))
         .flex()
         .items_center()
-        .gap(px(9.))
+        .gap(px(8.))
         .text_color(if active { p.text } else { p.muted })
         .when(active, |style| style.bg(p.selection))
-        .when(!active, |style| style.hover(|style| style.bg(p.card_hover)))
+        .when(!active, |style| style.hover(|style| style.bg(p.card_hover).text_color(p.text)))
         .cursor_pointer()
-        .on_hover(on_hover)
         .on_click(on_click)
         .on_mouse_down(MouseButton::Right, on_right)
         .on_mouse_down(MouseButton::Middle, on_middle)
@@ -1553,7 +1616,7 @@ fn drive_row(
                 .child(img(image).w_full().h_full().object_fit(ObjectFit::Contain))
                 .into_any_element(),
             None => {
-                glyph("\u{E7F1}", 13., if active { p.accent } else { p.muted }).into_any_element()
+                glyph("\u{E7F1}", 13., p.muted).into_any_element()
             }
         })
         .when(!only, |row| row.child(
@@ -1574,12 +1637,14 @@ fn drive_row(
                                 .min_w(px(0.))
                                 .text_size(px(13.))
                                 .text_ellipsis()
+                                .whitespace_nowrap()
                                 .text_color(if active { p.text } else { p.muted })
                                 .child(title),
                         )
                         .child(
                             div()
                                 .flex_shrink_0()
+                                .font_family(UI_FONT)
                                 .text_size(px(10.))
                                 .text_color(p.dim)
                                 .child(free_label),
@@ -1600,6 +1665,7 @@ fn drive_row(
                         ),
                 )),
         ))
+        .when(active, |row| row.child(active_rail(p)))
         .into_any_element()
 }
 
@@ -1640,15 +1706,27 @@ fn command_bar(app: &XoolFiles, p: &Colors, cx: &mut Context<XoolFiles>) -> AnyE
         .into_any_element()
 }
 
+fn toolbar_units(value: f32) -> f32 {
+    value * TOOLBAR_SCALE
+}
+
+fn toolbar_px(value: f32) -> Pixels {
+    px(toolbar_units(value))
+}
+
+fn toolbar_shows_navigation(width: f32) -> bool {
+    width >= toolbar_units(420.)
+}
+
 fn toolbar(app: &XoolFiles, p: &Colors, width: f32, window: &Window, cx: &mut Context<XoolFiles>) -> AnyElement {
     let tab = app.active_tab();
     let can_back = tab.hist_index > 0;
     let can_forward = tab.hist_index + 1 < tab.history.len();
     let can_up = !fs_model::is_recycle_bin(&tab.path) && tab.path.parent().is_some();
-    let narrow = width < 420.;
-    let compact_ui = width < 680.;
-    let address_compact = width < 550.;
-    let essentials_only = width < 270.;
+    let narrow = !toolbar_shows_navigation(width);
+    let compact_ui = width < toolbar_units(680.);
+    let address_compact = width < toolbar_units(550.);
+    let essentials_only = width < toolbar_units(270.);
 
     let mut bar = div()
         .h_full()
@@ -1657,61 +1735,61 @@ fn toolbar(app: &XoolFiles, p: &Colors, width: f32, window: &Window, cx: &mut Co
         .overflow_hidden()
         .flex()
         .items_center()
-        .gap(px(8.));
+        .gap(toolbar_px(TOOLBAR_CONTROL_GAP));
 
     // Navegación
     let nav = div()
-        .h(px(34.))
+        .h(toolbar_px(34.))
+        .flex_shrink_0()
         .flex()
         .items_center()
-        .rounded(px(8.))
-        .px(px(2.)).gap(px(2.))
-        .bg(p.card)
+        .rounded(toolbar_px(6.))
+        .gap(toolbar_px(1.))
         .child(icon_button(
             "nav-back",
             "icons/nav-back.svg",
-            12.,
+            toolbar_units(11.),
             p,
             false,
             can_back,
             cx.listener(|this: &mut XoolFiles, _: &ClickEvent, window, cx| {
                 this.travel(-1, window, cx);
             }),
-        ).size(px(28.)).rounded(px(5.)))
+        ).size(toolbar_px(28.)).rounded(toolbar_px(5.)))
         .child(icon_button(
             "nav-forward",
             "icons/nav-forward.svg",
-            12.,
+            toolbar_units(11.),
             p,
             false,
             can_forward,
             cx.listener(|this: &mut XoolFiles, _: &ClickEvent, window, cx| {
                 this.travel(1, window, cx);
             }),
-        ).size(px(28.)).rounded(px(5.)))
-        .child(div().w(px(1.)).h(px(16.)).bg(p.border))
+        ).size(toolbar_px(28.)).rounded(toolbar_px(5.)))
         .child(icon_button(
             "nav-up",
             "icons/nav-up.svg",
-            12.,
+            toolbar_units(11.),
             p,
             false,
             can_up,
             cx.listener(|this: &mut XoolFiles, _: &ClickEvent, window, cx| {
                 this.go_up(window, cx);
             }),
-        ).size(px(28.)).rounded(px(5.)))
+        ).size(toolbar_px(28.)).rounded(toolbar_px(5.)))
         .child(icon_button(
             "nav-refresh",
             "icons/nav-refresh.svg",
-            12.,
+            toolbar_units(11.),
             p,
             false,
             true,
             cx.listener(|this: &mut XoolFiles, _: &ClickEvent, _, cx| {
                 this.refresh_active(cx);
             }),
-        ).size(px(28.)).rounded(px(5.)).bg(p.panel_soft));
+        ).size(toolbar_px(28.)).rounded(toolbar_px(5.)))
+        .child(div().w(toolbar_px(1.)).h(toolbar_px(20.)).ml(toolbar_px(7.)).bg(p.border_soft));
 
     if !narrow {
         bar = bar.child(nav);
@@ -1733,21 +1811,23 @@ fn toolbar(app: &XoolFiles, p: &Colors, width: f32, window: &Window, cx: &mut Co
             .child(address_measure)
             .flex_1()
             .min_w(px(0.))
-            .overflow_hidden()
-            .h(px(34.))
+            .h(toolbar_px(32.))
             .flex()
             .items_center()
-            .px(px(9.))
-            .rounded(px(9.))
+            .px(toolbar_px(9.))
+            .rounded(toolbar_px(8.))
             .bg(p.input)
             .border_1()
             .border_color(p.accent)
             .child(
                 div().w_full().child(
-                    Input::new(&app.address)
-                        .appearance(false)
-                        .bordered(false)
-                        .h(px(30.)),
+                    gpui::Styled::h(
+                        Input::new(&app.address)
+                            .appearance(false)
+                            .bordered(false)
+                            .text_size(toolbar_px(TOOLBAR_LABEL_SIZE)),
+                        toolbar_px(28.),
+                    ),
                 ),
             )
             .into_any_element()
@@ -1759,15 +1839,15 @@ fn toolbar(app: &XoolFiles, p: &Colors, width: f32, window: &Window, cx: &mut Co
             .flex_1()
             .min_w(px(0.))
             .overflow_hidden()
-            .h(px(34.))
+            .h(toolbar_px(32.))
             .flex()
             .items_center()
-            .gap(px(4.))
-            .px(px(6.))
-            .rounded(px(9.))
-            .bg(p.input)
+            .gap(toolbar_px(4.))
+            .px(toolbar_px(5.))
+            .pr(toolbar_px(if address_compact { 5. } else { 61. }))
+            .rounded(toolbar_px(8.))
             .border_1()
-            .border_color(p.border)
+            .border_color(rgba(0x00000000))
             .cursor_pointer()
             .on_click(
                 cx.listener(|this: &mut XoolFiles, _: &ClickEvent, window, cx| {
@@ -1781,33 +1861,9 @@ fn toolbar(app: &XoolFiles, p: &Colors, width: f32, window: &Window, cx: &mut Co
                 cx.stop_propagation();
             }))
             .child(breadcrumbs(app, address_compact, p, window, cx))
-            .when(!address_compact, |style| {
-                style
-                    .child(icon_button(
-                        "address-history",
-                        "\u{E81C}",
-                        11.,
-                        p,
-                        app.address_history_open,
-                        true,
-                        cx.listener(|this: &mut XoolFiles, _: &ClickEvent, _, cx| {
-                            this.toggle_address_history(cx);
-                            cx.stop_propagation();
-                        }),
-                    ))
-                    .child(icon_button(
-                        "address-edit",
-                        "\u{E70F}",
-                        11.,
-                        p,
-                        false,
-                        true,
-                        cx.listener(|this: &mut XoolFiles, _: &ClickEvent, window, cx| {
-                            this.begin_address_edit(window, cx);
-                            cx.stop_propagation();
-                        }),
-                    ))
-            })
+            .when(!address_compact, |row| row.child(
+                div().absolute().right(toolbar_px(3.)).top(toolbar_px(2.)).child(address_tools(app, p, cx))
+            ))
             .into_any_element()
     };
     bar = bar.child(address);
@@ -1816,39 +1872,35 @@ fn toolbar(app: &XoolFiles, p: &Colors, width: f32, window: &Window, cx: &mut Co
     let sort_label = tab.sort.label();
     let mut sort_button = div()
         .id("sort-button")
-        .h(px(34.))
-        .px(px(if compact_ui { 7. } else { 9. }))
+        .h(toolbar_px(34.))
+        .px(toolbar_px(if compact_ui { 7. } else { 9. }))
         .flex_shrink_0()
         .flex()
         .items_center()
-        .gap(px(6.))
-        .rounded(px(9.))
-        .bg(p.input)
-        .border_1()
-        .border_color(if app.sort_menu {
-            p.accent_soft
-        } else {
-            p.border
-        })
+        .gap(toolbar_px(6.))
+        .rounded(toolbar_px(7.))
+        .font_family(UI_FONT)
         .text_color(p.muted)
-        .text_size(px(10.5))
+        .text_size(toolbar_px(TOOLBAR_LABEL_SIZE))
+        .cursor_pointer()
+        .when(app.sort_menu, |style| style.bg(p.card_hover).text_color(p.text))
         .hover(|style| style.bg(p.card_hover).text_color(p.text))
         .on_click(cx.listener(|this: &mut XoolFiles, _: &ClickEvent, _, cx| {
             this.sort_menu = !this.sort_menu;
             this.context_menu = None;
             cx.notify();
         }))
-        .child(glyph("\u{E8CB}", 11., p.muted));
+        .child(glyph("icons/toolbar-sort.svg", toolbar_units(11.), p.muted));
     if !compact_ui {
         sort_button = sort_button.child(SharedString::from(sort_label));
     }
     sort_button = sort_button.child(glyph(
         if tab.sort_desc {
-            "\u{E70D}"
+            "icons/toolbar-sort-desc.svg"
         } else {
-            "\u{E70E}"
+            "icons/toolbar-sort-asc.svg"
         },
-        7.,
+        toolbar_units(7.),
         p.dim,
     ));
     bar = bar.child(sort_button);
@@ -1858,7 +1910,7 @@ fn toolbar(app: &XoolFiles, p: &Colors, width: f32, window: &Window, cx: &mut Co
     bar = bar.when(!essentials_only, |bar| bar.child(icon_button(
         "view-toggle",
         if grid { "icons/toolbar-view-details.svg" } else { "icons/toolbar-view-grid.svg" },
-        12.,
+        toolbar_units(12.),
         p,
         false,
         true,
@@ -1866,25 +1918,25 @@ fn toolbar(app: &XoolFiles, p: &Colors, width: f32, window: &Window, cx: &mut Co
             let zoom = if this.active_tab().view == ViewMode::Grid { 0 } else { 25 };
             this.set_zoom(zoom, cx);
         }),
-    ).tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(view_hint).build(window, cx))));
+    ).size(toolbar_px(28.)).rounded(toolbar_px(6.)).tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(view_hint).build(window, cx))));
 
     // Dividir y Vista previa comparten un control segmentado para que se
     // lean como dos estados del mismo grupo, igual que Lista | Cuadrícula.
     let mut view_actions = div()
         .id("view-actions")
-        .h(px(34.))
+        .h(toolbar_px(32.))
         .flex_shrink_0()
         .flex()
         .items_center()
-        .gap(px(2.))
-        .p(px(2.))
-        .rounded(px(9.))
-        .bg(p.input)
+        .gap(toolbar_px(1.))
+        .p(toolbar_px(2.))
+        .rounded(toolbar_px(8.))
         .border_1()
-        .border_color(p.border);
-    view_actions = view_actions.child(segment_button(
+        .border_color(rgba(0x00000000));
+    view_actions = view_actions.child(toolbar_segment_button(
         "split-toggle",
-        "",
+        "icons/toolbar-split.svg",
+        13.,
         if compact_ui { None } else { Some(tr("Dividir", "Split")) },
         p,
         app.panes.len() > 1,
@@ -1892,10 +1944,11 @@ fn toolbar(app: &XoolFiles, p: &Colors, width: f32, window: &Window, cx: &mut Co
             this.toggle_split(window, cx);
         }),
     ));
-    view_actions = view_actions.child(div().w(px(1.)).h(px(14.)).flex_shrink_0().bg(p.border));
-    view_actions = view_actions.child(segment_button(
+    view_actions = view_actions.child(div().w(toolbar_px(1.)).h(toolbar_px(12.)).flex_shrink_0().bg(p.border_soft));
+    view_actions = view_actions.child(toolbar_segment_button(
         "preview-toggle",
-        "\u{E8A1}",
+        "icons/toolbar-preview.svg",
+        11.,
         if compact_ui { None } else { Some(tr("Vista previa", "Preview")) },
         p,
         app.settings.show_preview,
@@ -1908,49 +1961,83 @@ fn toolbar(app: &XoolFiles, p: &Colors, width: f32, window: &Window, cx: &mut Co
     let settings = icon_button(
         "settings-button",
         "icons/toolbar-settings.svg",
-        16.,
+        toolbar_units(16.),
         p,
         false,
         true,
         cx.listener(|this: &mut XoolFiles, _: &ClickEvent, window, cx| {
             this.open_settings(window, cx);
         }),
-    ).size(px(34.)).flex_shrink_0().rounded(px(9.)).bg(p.card);
+    ).size(toolbar_px(32.)).flex_shrink_0().rounded(toolbar_px(7.));
 
     div().h(px(TOOLBAR_HEIGHT)).w_full().flex_shrink_0()
-        .flex().items_center().gap(px(8.)).px(px(12.))
+        .flex().items_center().gap(toolbar_px(10.)).px(toolbar_px(TOOLBAR_EDGE_INSET))
         .bg(p.toolbar).border_b_1().border_color(p.border_soft)
         .child(bar).child(settings).into_any_element()
 }
 
+const BREADCRUMB_CHEVRON_WIDTH: f32 = 11.;
+
+fn breadcrumb_chevron(color: Rgba) -> AnyElement {
+    canvas(|_, _, _| (), move |bounds, (), window, _| {
+        let at = |x, y| gpui::point(bounds.origin.x + toolbar_px(x), bounds.origin.y + toolbar_px(y));
+        let mut chevron = gpui::PathBuilder::stroke(toolbar_px(1.4));
+        chevron.move_to(at(3.486, 3.385));
+        chevron.line_to(at(7.314, 7.));
+        chevron.line_to(at(3.486, 10.615));
+        if let Ok(path) = chevron.build() {
+            window.paint_path(path, color);
+        }
+    })
+    .w(toolbar_px(BREADCRUMB_CHEVRON_WIDTH))
+    .h(toolbar_px(14.))
+    .flex_shrink_0()
+    .into_any_element()
+}
+
 fn breadcrumbs(app: &XoolFiles, controls_hidden: bool, p: &Colors, window: &Window, cx: &mut Context<XoolFiles>) -> AnyElement {
     let path = &app.active_tab().path;
-    let mut parts = breadcrumb_parts(path);
+    let parts = breadcrumb_parts(path);
     if !app.settings.path_breadcrumbs || parts.is_empty() {
         let label = if fs_model::is_recycle_bin(path) { tr("Papelera", "Recycle Bin").to_owned() } else { fs_model::normalize_path(path) };
-        return div().flex_1().min_w(px(0.)).px(px(6.)).truncate()
-            .text_size(px(11.5)).text_color(p.text).child(label).into_any_element();
+        return div().flex_1().min_w(px(0.)).px(toolbar_px(6.)).truncate()
+            .text_size(toolbar_px(TOOLBAR_LABEL_SIZE)).text_color(p.text).child(label).into_any_element();
     }
 
-    let mut collapsed = None;
-    if app.settings.compact_paths && parts.len() > 1 && let Some(bounds) = app.address_bounds {
-        let width = (f32::from(bounds.size.width) - if controls_hidden { 14. } else { 86. }).max(0.);
-        let widths: Vec<_> = parts.iter().map(|(label, _)| measure_grid_text(label, 11.5, window) + 22.).collect();
-        if widths.iter().sum::<f32>() > width {
-            let last = widths.len() - 1;
-            let keep_root = last > 1 && widths[0] + widths[last] + 36. <= width;
-            let first_hidden = usize::from(keep_root);
-            let mut space = width - widths[last] - 36. - if keep_root { widths[0] } else { 0. };
-            let mut end = last;
-            while end > first_hidden + 1 && widths[end - 1] <= space {
-                end -= 1;
-                space -= widths[end];
-            }
-            let hidden = parts.drain(first_hidden..end).collect::<Vec<_>>();
-            collapsed = Some((first_hidden, hidden));
-        }
-    }
-    let last = parts.len().saturating_sub(1);
+    let compact = app.settings.compact_paths;
+    let last = parts.len() - 1;
+    let layout = app.breadcrumb_width.filter(|_| compact).map(|width| {
+        // Preserve the original breathing room beside the path actions.
+        let width = f32::from(width);
+        let width = app.address_bounds.map_or(width, |bounds| {
+            let reserve = toolbar_units(if controls_hidden { 14. } else { 89. });
+            width.min((f32::from(bounds.size.width) - reserve).max(0.))
+        });
+        let text_width = |label: &str, weight| {
+            let mut style = window.text_style();
+            style.font_family = UI_FONT.into();
+            style.font_weight = weight;
+            let run = style.to_run(label.len());
+            f32::from(window.text_system().layout_line(
+                label, toolbar_px(TOOLBAR_LABEL_SIZE), &[run], None,
+            ).width).ceil()
+        };
+        let widths: Vec<_> = parts.iter().enumerate().map(|(index, (label, _))| {
+            text_width(label, if index == last { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+        }).collect();
+        crate::breadcrumb_layout::compact_breadcrumbs(
+            width,
+            &widths,
+            toolbar_units(BREADCRUMB_CHEVRON_WIDTH),
+            text_width("…", FontWeight::NORMAL),
+            toolbar_units(7.),
+            toolbar_units(2.),
+            text_width("W…", FontWeight::MEDIUM),
+        )
+    });
+    let first = layout.as_ref().map_or(0, |layout| layout.first);
+    let padding = layout.as_ref().map_or(toolbar_px(7.), |layout| px(layout.padding));
+    let show_older = layout.as_ref().is_some_and(|layout| layout.show_older);
 
     let mut row = div()
         .id("breadcrumbs")
@@ -1958,44 +2045,59 @@ fn breadcrumbs(app: &XoolFiles, controls_hidden: bool, p: &Colors, window: &Wind
         .min_w(px(0.))
         .flex()
         .items_center()
-        .gap(px(1.))
-        .when(!app.settings.compact_paths, |row| row.overflow_x_scroll())
-        .when(app.settings.compact_paths, |row| row.overflow_hidden());
+        .gap(px(0.))
+        .font_family(UI_FONT)
+        .when(!compact, |row| row.overflow_x_scroll())
+        .when(compact, |row| {
+            // Measure just the laid-out breadcrumb row: the address border,
+            // padding and space reserved for the action icons are already out.
+            let entity = cx.entity().downgrade();
+            let measure = canvas(move |bounds, _, cx| {
+                let _ = entity.update(cx, |this, cx| {
+                    if this.breadcrumb_width != Some(bounds.size.width) {
+                        this.breadcrumb_width = Some(bounds.size.width);
+                        cx.notify();
+                    }
+                });
+            }, |_, _, _, _| {}).absolute().top(px(0.)).left(px(0.)).size_full();
+            row.relative().overflow_hidden().child(measure)
+        });
 
-    for (index, (label, crumb_path)) in parts.into_iter().enumerate() {
-        let has_collapsed = collapsed.as_ref().is_some_and(|(position, _)| *position == index);
-        if has_collapsed {
-            if index > 0 { row = row.child(glyph("\u{E76C}", 7., p.dim)); }
-            let (_, hidden) = collapsed.take().unwrap();
-            row = row.child(div().id("address-hidden-folders").h(px(24.)).px(px(6.))
-                .flex_shrink_0().flex().items_center().rounded(px(5.)).text_color(p.muted)
-                .cursor_pointer().hover(|item| item.bg(p.card_hover).text_color(p.text))
-                .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(tr("Mostrar carpetas de la ruta", "Show folders in this path")).build(window, cx))
-                .on_click(cx.listener(move |this: &mut XoolFiles, event: &ClickEvent, window, cx| {
-                    let position = event.position();
-                    this.open_context_menu(MenuTarget::AddressAncestors(hidden.clone()), f32::from(position.x),
-                        f32::from(position.y + px(12.)), window, cx);
-                    cx.stop_propagation();
-                }))
-                .child("…"));
-        }
-        if index > 0 || has_collapsed {
-            row = row.child(glyph("\u{E76C}", 7., p.dim));
+    if show_older {
+        let hidden = parts[..first].to_vec();
+        row = row.child(div().id("address-hidden-folders").h(toolbar_px(27.)).px(padding)
+            .flex_shrink_0().flex().items_center().rounded(toolbar_px(6.)).text_size(toolbar_px(TOOLBAR_LABEL_SIZE)).text_color(p.muted)
+            .cursor_pointer().hover(|item| item.bg(p.card_hover).text_color(p.text))
+            .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(tr("Mostrar carpetas de la ruta", "Show folders in this path")).build(window, cx))
+            .on_click(cx.listener(move |this: &mut XoolFiles, event: &ClickEvent, window, cx| {
+                let position = event.position();
+                this.open_context_menu(MenuTarget::AddressAncestors(hidden.clone()), f32::from(position.x),
+                    f32::from(position.y + toolbar_px(12.)), window, cx);
+                cx.stop_propagation();
+            }))
+            .child("…"));
+    }
+
+    for (index, (label, crumb_path)) in parts.into_iter().enumerate().skip(first) {
+        if index > first || show_older {
+            row = row.child(breadcrumb_chevron(p.muted));
         }
         let active = index == last;
         let navigation_path = crumb_path.clone();
         let new_tab_path = crumb_path.clone();
         let context_path = crumb_path.clone();
+        let crumb_width = layout.as_ref().map(|layout| px(layout.widths[index - first]));
         let crumb = div()
                 .id(("crumb", index))
-                .h(px(24.))
-                .px(px(6.))
-                .when(active && app.settings.compact_paths, |item| item.min_w(px(0.)).flex_shrink())
-                .when(!active || !app.settings.compact_paths, |item| item.flex_shrink_0())
+                .h(toolbar_px(27.))
+                .px(padding)
+                .when(compact, |item| item.min_w(px(0.)))
+                .when_some(crumb_width, |item, width| item.w(width).flex_shrink_0())
+                .when(!compact, |item| item.flex_shrink_0())
                 .flex()
                 .items_center()
-                .rounded(px(5.))
-                .text_size(px(11.5))
+                .rounded(toolbar_px(6.))
+                .text_size(toolbar_px(TOOLBAR_LABEL_SIZE))
                 .text_color(if active { p.text } else { p.muted })
                 .when(active, |style| style.font_weight(FontWeight::MEDIUM))
                 .hover(|style| style.bg(p.card_hover).text_color(p.text))
@@ -2024,7 +2126,8 @@ fn breadcrumbs(app: &XoolFiles, controls_hidden: bool, p: &Colors, window: &Wind
                         cx.stop_propagation();
                     },
                 ))
-                .child(div().min_w(px(0.)).truncate().child(SharedString::from(label)));
+                .child(div().min_w(px(0.)).when(crumb_width.is_some(), |text| text.flex_1())
+                    .truncate().child(SharedString::from(label)));
         let crumb = if fs_model::is_recycle_bin(&crumb_path) { crumb } else {
             folder_drop_target(crumb, crumb_path, None, p, cx)
         };
@@ -2032,6 +2135,41 @@ fn breadcrumbs(app: &XoolFiles, controls_hidden: bool, p: &Colors, window: &Wind
     }
 
     row.into_any_element()
+}
+
+fn address_tools(app: &XoolFiles, p: &Colors, cx: &mut Context<XoolFiles>) -> AnyElement {
+    div()
+        .id("address-tools")
+        .h(toolbar_px(28.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(toolbar_px(1.))
+        .child(icon_button(
+            "address-history",
+            "icons/toolbar-address-history.svg",
+            toolbar_units(12.),
+            p,
+            app.address_history_open,
+            true,
+            cx.listener(|this: &mut XoolFiles, _: &ClickEvent, _, cx| {
+                this.toggle_address_history(cx);
+                cx.stop_propagation();
+            }),
+        ).size(toolbar_px(28.)).rounded(toolbar_px(7.)))
+        .child(icon_button(
+            "address-edit",
+            "icons/toolbar-address-edit.svg",
+            toolbar_units(11.),
+            p,
+            false,
+            true,
+            cx.listener(|this: &mut XoolFiles, _: &ClickEvent, window, cx| {
+                this.begin_address_edit(window, cx);
+                cx.stop_propagation();
+            }),
+        ).size(toolbar_px(28.)).rounded(toolbar_px(7.)))
+        .into_any_element()
 }
 
 // ---------------------------------------------------------------------------
@@ -2141,6 +2279,13 @@ fn pane_view(
         .into_any_element()
 }
 
+const COMPACT_VISUAL_SIZE: f32 = 22.;
+const GRID_RASTER_SIZE: u32 = 256;
+
+fn compact_visual_pixels(window: &Window) -> u32 {
+    (COMPACT_VISUAL_SIZE * window.scale_factor()).ceil().clamp(1., 128.) as u32
+}
+
 struct VisibleThumbnails {
     app: gpui::WeakEntity<XoolFiles>,
     tab_id: u64,
@@ -2157,16 +2302,22 @@ impl gpui::UniformListDecoration for VisibleThumbnails {
         scroll_offset: gpui::Point<Pixels>,
         item_height: Pixels,
         _row_count: usize,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut gpui::App,
     ) -> AnyElement {
         let range = rows.start * self.columns..rows.end * self.columns;
+        let raster_size = if self.grid_cell_width.is_some() {
+            GRID_RASTER_SIZE
+        } else {
+            compact_visual_pixels(window)
+        };
         let _ = self.app.update(cx, |app, cx| {
             app.marquee_layouts.insert(self.tab_id, crate::marquee::Layout {
                 viewport: bounds, offset: scroll_offset, row_height: item_height, rows,
                 columns: self.columns, gap: self.gap, grid_cell_width: self.grid_cell_width,
             });
-            app.load_visible_thumbnails(self.tab_id, range.clone(), cx);
+            app.load_visible_thumbnails(self.tab_id, range.clone(), raster_size, cx);
+            app.load_folder_sizes(self.tab_id, range.clone(), cx);
             app.load_folder_counts(self.tab_id, range, cx);
         });
         div().into_any_element()
@@ -2322,9 +2473,10 @@ fn file_area(
                     ("list-list", tab_id),
                     row_count,
                     cx.processor(
-                        move |this: &mut XoolFiles, range: Range<usize>, _window, cx| {
+                        move |this: &mut XoolFiles, range: Range<usize>, window, cx| {
                             list_rows(
-                                this, tab_id, range, row_h, columns, mode, widths, show_ext, &colors, cx,
+                                this, tab_id, range, row_h, columns, mode, widths, show_ext,
+                                compact_visual_pixels(window), &colors, cx,
                             )
                         },
                     ),
@@ -2344,7 +2496,7 @@ fn file_area(
                             .id("list-scroll-wrap")
                             .flex_1()
                             .min_h(px(0.))
-                            .px(px(8.))
+                            .px(px(FILE_LIST_GUTTER))
                             .pt(px(4.))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |this: &mut XoolFiles, event: &MouseDownEvent, window, _| {
                                 crate::marquee::begin(this, tab_id, event, window);
@@ -2489,20 +2641,19 @@ fn empty_state(
         .w_full()
         .items_center()
         .justify_center()
-        .gap(px(8.))
+        .gap(px(10.))
         .px(px(30.))
         .child(
             div()
-                .w(px(62.))
-                .h(px(62.))
-                .rounded(px(18.))
-                .bg(p.card)
+                .w(px(52.))
+                .h(px(52.))
+                .rounded_full()
                 .border_1()
                 .border_color(p.border_soft)
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(glyph(icon, 24., p.dim)),
+                .child(glyph(icon, 21., p.dim)),
         )
         .child(
             div()
@@ -2513,7 +2664,7 @@ fn empty_state(
         )
         .when(!subtitle.is_empty(), |state| state.child(
             div()
-                .max_w(px(330.))
+                .max_w(px(340.))
                 .text_size(px(10.5))
                 .text_color(p.muted)
                 .text_center()
@@ -2525,8 +2676,8 @@ fn empty_state(
                     .id("empty-action")
                     .mt(px(4.))
                     .h(px(30.))
-                    .px(px(12.))
-                    .rounded(px(8.))
+                    .px(px(13.))
+                    .rounded(px(7.))
                     .bg(p.accent)
                     .text_color(p.accent_fg)
                     .text_size(px(10.5))
@@ -2552,10 +2703,14 @@ fn list_header(
     p: &Colors,
     cx: &mut Context<XoolFiles>,
 ) -> AnyElement {
+    let file_ink = file_view_text_colors(&app.settings, p);
     let mut header = div().id("detail-header")
-        .h(px(28.)).w_full().flex_shrink_0().flex().items_center()
-        .px(px(16.)).border_b_1().border_color(p.border_soft)
-        .text_size(px(9.)).font_weight(FontWeight::SEMIBOLD).text_color(p.dim)
+        .when(light_translucent(&app.settings), |bar| bar.bg(p.toolbar))
+        .h(px(30.)).w_full().flex_shrink_0().flex().items_center()
+        // The virtual list has its own side gutter in addition to row padding.
+        .pl(px(FILE_LIST_GUTTER + FILE_ROW_INSET))
+        .pr(px(FILE_LIST_GUTTER + FILE_ROW_INSET)).border_b_1().border_color(p.border_soft)
+        .font_family(UI_FONT).text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(file_ink.dim)
         .on_mouse_down(MouseButton::Right, cx.listener(
             |this: &mut XoolFiles, event: &MouseDownEvent, _, cx| {
                 this.close_context_menu(cx);
@@ -2564,16 +2719,14 @@ fn list_header(
                 cx.stop_propagation();
             },
         ))
-        .child(header_cell("NOMBRE", SortKey::Name, None, sort, sort_desc, pane_index, p, cx));
+        .child(header_cell(tr("Nombre", "Name"), SortKey::Name, None, 32., sort, sort_desc, pane_index, &file_ink, cx));
     for &column in &app.settings.detail_column_order {
         let index = column.index();
         if widths[index] == 0.0 { continue; }
-        let active = app.column_resize.as_ref().is_some_and(|drag| drag.index == index && drag.tab_id == app.panes[pane_index].active_tab().id);
         header = header.child(
             div().id(("column-divider", index)).w(px(10.)).h_full().flex_shrink_0()
                 .flex().items_center().justify_center().cursor(CursorStyle::ResizeLeftRight)
-                .hover(|style| style.bg(p.accent_soft))
-                .child(div().w(px(1.)).h(px(17.)).bg(if active { p.accent } else { p.border }))
+                .child(div().w(px(1.)).h(px(17.)).bg(p.border_soft))
                 .on_mouse_down(MouseButton::Left, cx.listener(
                     move |this: &mut XoolFiles, event: &MouseDownEvent, _, cx| {
                         this.begin_column_resize(pane_index, index, pane_w, widths, f32::from(event.position.x), cx);
@@ -2581,10 +2734,11 @@ fn list_header(
                     },
                 )),
         ).child(if let Some(key) = column.sort_key() {
-            header_cell(column.label(), key, Some(widths[index]), sort, sort_desc, pane_index, p, cx)
+            header_cell(column.label(), key, Some(widths[index]), 0., sort, sort_desc, pane_index, &file_ink, cx)
         } else {
-            div().w(px(widths[index])).flex_shrink_0().px(px(4.)).truncate()
-                .child(column.label()).into_any_element()
+            div().w(px(widths[index])).flex_shrink_0().h(px(22.)).flex().items_center()
+                .pl(px(DETAIL_TEXT_INSET)).pr(px(3.)).justify_start()
+                .truncate().child(column.label()).into_any_element()
         });
     }
     header.into_any_element()
@@ -2594,6 +2748,7 @@ fn header_cell(
     label: &'static str,
     key: SortKey,
     width: Option<f32>,
+    indent: f32,
     sort: SortKey,
     sort_desc: bool,
     pane_index: usize,
@@ -2604,13 +2759,13 @@ fn header_cell(
     let mut cell = div()
         .id(("header", sort_index(key)))
         .h(px(22.))
-        .px(px(4.))
-        .rounded(px(4.))
         .flex()
         .items_center()
         .gap(px(4.))
+        .when(width.is_some(), |cell| cell.pl(px(DETAIL_TEXT_INSET)).pr(px(3.)).justify_start())
+        .when(indent > 0., |cell| cell.pl(px(indent)))
         .text_color(if active { p.text } else { p.dim })
-        .hover(|style| style.bg(p.card_hover).text_color(p.text))
+        .hover(|style| style.text_color(p.text))
         .cursor_pointer()
         .on_click(
             cx.listener(move |this: &mut XoolFiles, _: &ClickEvent, window, cx| {
@@ -2628,13 +2783,14 @@ fn header_cell(
         None => cell.flex_1().min_w(px(80.)),
     };
 
+    let arrow = || glyph(
+        if sort_desc { "\u{E70D}" } else { "\u{E70E}" },
+        10.5,
+        p.accent,
+    );
     cell = cell.child(label);
     if active {
-        cell = cell.child(glyph(
-            if sort_desc { "\u{E70D}" } else { "\u{E70E}" },
-            7.,
-            p.accent,
-        ));
+        cell = cell.child(arrow());
     }
     cell.into_any_element()
 }
@@ -2761,6 +2917,7 @@ fn grid_rows(
     };
     let rename_path = app.rename_path.clone().filter(|_| app.rename_tab == Some(tab_id));
     let rename_input = app.rename_input.clone();
+    let dark_file_text = light_translucent(&app.settings);
     let selection_paths = OnceCell::<Arc<[PathBuf]>>::new();
     let selection = &tab.selection;
 
@@ -2801,6 +2958,7 @@ fn grid_rows(
                         drag_paths,
                         renaming,
                         &rename_input,
+                        dark_file_text,
                         p,
                         window,
                         cx,
@@ -2848,6 +3006,7 @@ fn grid_cell(
     drag_paths: Arc<[PathBuf]>,
     renaming: bool,
     rename_input: &Entity<InputState>,
+    dark_file_text: bool,
     p: &Colors,
     window: &Window,
     cx: &mut Context<XoolFiles>,
@@ -2855,7 +3014,6 @@ fn grid_cell(
     let uid = tab_id as usize * 100_000 + visible_index;
     let path = entry.path.clone();
     let path_menu = path.clone();
-    let path_hover = path.clone();
     let path_middle = path.clone();
     let name = entry.display_name(show_ext);
     let is_dir = entry.is_dir;
@@ -2903,7 +3061,7 @@ fn grid_cell(
                     .bordered(false)
                     .p(px(0.))
                     .text_size(px(name_size))
-                    .text_color(p.text)
+                    .text_color(if dark_file_text { rgb(0x101012) } else { p.text })
                     .line_height(px(name_line))
                     .items_start()
                     .h(px(name_line))
@@ -2920,7 +3078,7 @@ fn grid_cell(
             .children(lines.into_iter().map(|line| {
                 div().w_full().h(px(name_line)).flex_shrink_0()
                     .text_size(px(name_size)).line_height(px(name_line))
-                    .truncate().text_center().text_color(if selected { p.text } else { p.muted })
+                    .truncate().text_center().text_color(if dark_file_text { rgb(0x101012) } else { p.text })
                     .child(SharedString::from(line))
             }))
     };
@@ -2935,10 +3093,10 @@ fn grid_cell(
         .flex_col()
         .items_center()
         .overflow_hidden()
-        .rounded(px(10.))
         .when_some(hover_fields.filter(|fields| fields.any()), |cell, fields| cell.tooltip(file_details(entry, *p, fields)))
         // El borde se reserva siempre para que el contenido no se desplace
         // al seleccionar la celda; solo cambia su color.
+        .rounded(px(8.))
         .border_1()
         .border_color(if selected {
             p.accent_soft
@@ -2960,20 +3118,10 @@ fn grid_cell(
         )
         .on_click(
             cx.listener(move |this: &mut XoolFiles, event: &ClickEvent, window, cx| {
-                let single_click = this.settings.single_click_files && !this.in_recycle_bin()
-                    && this.active_tab().entry_for(&path).is_some_and(|entry| !entry.is_dir && !entry.folder_shortcut);
-                if if single_click { event.click_count() == 1 && !event.modifiers().modified() }
-                    else { event.click_count() >= 2 } {
-                    this.activate_entry(path.clone(), event.modifiers(), window, cx);
-                } else {
-                    this.click_file_view_entry(path.clone(), event.modifiers(), window, cx);
-                }
+                this.handle_file_view_click(tab_id, path.clone(), event, window, cx);
                 cx.stop_propagation();
             }),
         )
-        .on_hover(cx.listener(move |this: &mut XoolFiles, hovering: &bool, window, cx| {
-            this.hover_file_context_menu(tab_id, &path_hover, *hovering, window, cx);
-        }))
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(
@@ -3010,6 +3158,7 @@ fn grid_cell(
                     &extension,
                     icon_size,
                     (cell_w - pad * 2.0).max(0.),
+                    GRID_RASTER_SIZE,
                 )),
         )
         .child(name_block)
@@ -3023,7 +3172,7 @@ fn grid_cell(
                     .line_height(px(meta_line))
                     .truncate()
                     .text_center()
-                    .text_color(p.dim)
+                    .text_color(if dark_file_text { rgb(0x101012) } else { p.dim })
                     .child(SharedString::from(entry.size_label()))
             )
         });
@@ -3035,6 +3184,23 @@ fn grid_cell(
     cell.when(cut, |cell| cell.opacity(0.48)).into_any_element()
 }
 
+const FILE_ROW_HIGHLIGHT_GROUP: &str = "file-row-highlight";
+
+fn file_row_highlight(selected: bool, is_dir: bool, hover: Rgba, highlight: Rgba, drop_bg: Rgba) -> Div {
+    // Paint behind the content without adding layout space or changing the
+    // row hitbox. The whole row, including the unpainted edges, stays active.
+    div().absolute().left(px(0.)).right(px(0.)).top(px(1.25)).bottom(px(1.25))
+        .rounded(px(4.))
+        .when(selected, |surface| surface.bg(highlight))
+        .group_hover(FILE_ROW_HIGHLIGHT_GROUP, |style| style.bg(if selected { highlight } else { hover }))
+        .when(is_dir, |surface| {
+            surface
+                .group_drag_over::<crate::archives::ArchiveDrag>(FILE_ROW_HIGHLIGHT_GROUP, |style| style.bg(drop_bg))
+                .group_drag_over::<DragFiles>(FILE_ROW_HIGHLIGHT_GROUP, |style| style.bg(drop_bg))
+                .group_drag_over::<gpui::ExternalPaths>(FILE_ROW_HIGHLIGHT_GROUP, |style| style.bg(drop_bg))
+        })
+}
+
 fn list_rows(
     app: &mut XoolFiles,
     tab_id: u64,
@@ -3044,6 +3210,7 @@ fn list_rows(
     mode: ViewMode,
     widths: [f32; DETAIL_COLUMNS],
     show_ext: bool,
+    raster_size: u32,
     p: &Colors,
     cx: &mut Context<XoolFiles>,
 ) -> Vec<AnyElement> {
@@ -3052,16 +3219,16 @@ fn list_rows(
     };
     let rename_path = app.rename_path.clone().filter(|_| app.rename_tab == Some(tab_id));
     let rename_input = app.rename_input.clone();
+    let file_ink = file_view_text_colors(&app.settings, p);
     let selection_paths = OnceCell::<Arc<[PathBuf]>>::new();
     let selection = &tab.selection;
-    let (stripe, hover, highlight) = if app.settings.translucent_background {
+    let (hover, highlight) = if app.settings.translucent_background {
         (
-            Rgba { a: 0.32, ..p.panel_soft },
             Rgba { a: 0.58, ..p.card_hover },
             Rgba { a: p.selection.a.min(0.72), ..p.selection },
         )
     } else {
-        (p.panel_soft, p.card_hover, p.selection)
+        (p.card_hover, p.selection)
     };
 
     let mut rows = Vec::new();
@@ -3076,7 +3243,6 @@ fn list_rows(
         let selected = selection.contains(&entry.path);
         let path = entry.path.clone();
         let path_menu = path.clone();
-        let path_hover = path.clone();
         let path_middle = path.clone();
         let name = entry.display_name(show_ext);
         let is_dir = entry.is_dir;
@@ -3102,20 +3268,17 @@ fn list_rows(
 
         let mut row = div()
             .id(("row", uid))
+            .group(FILE_ROW_HIGHLIGHT_GROUP)
             .h(px(row_h))
             .when(columns == 1, |row| row.w_full())
             .when(columns > 1, |row| row.flex_1().min_w(px(0.)).overflow_hidden())
+            .relative()
             .flex()
             .items_center()
             .gap(px(10.))
-            .px(px(8.))
-            .rounded(px(7.))
+            .px(px(FILE_ROW_INSET))
             .when(app.settings.hover_details && app.settings.hover_fields.any(), |row| row.tooltip(file_details(entry, *p, app.settings.hover_fields)))
-            .when(selected, |style| style.bg(highlight))
-            .when(!selected, |style| {
-                style.when(visible_index % 2 == 1, |style| style.bg(stripe))
-                    .hover(move |style| style.bg(hover))
-            })
+            .child(file_row_highlight(selected, is_dir, hover, highlight, p.accent_soft))
             .cursor_pointer()
             .on_drag(
                 DragFiles { folder: is_dir && drag_paths.len() == 1, paths: drag_paths },
@@ -3127,20 +3290,10 @@ fn list_rows(
             )
             .on_click(
                 cx.listener(move |this: &mut XoolFiles, event: &ClickEvent, window, cx| {
-                    let single_click = this.settings.single_click_files && !this.in_recycle_bin()
-                    && this.active_tab().entry_for(&path).is_some_and(|entry| !entry.is_dir && !entry.folder_shortcut);
-                if if single_click { event.click_count() == 1 && !event.modifiers().modified() }
-                    else { event.click_count() >= 2 } {
-                        this.activate_entry(path.clone(), event.modifiers(), window, cx);
-                    } else {
-                        this.click_file_view_entry(path.clone(), event.modifiers(), window, cx);
-                    }
+                    this.handle_file_view_click(tab_id, path.clone(), event, window, cx);
                     cx.stop_propagation();
                 }),
             )
-            .on_hover(cx.listener(move |this: &mut XoolFiles, hovering: &bool, window, cx| {
-                this.hover_file_context_menu(tab_id, &path_hover, *hovering, window, cx);
-            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(
@@ -3177,13 +3330,15 @@ fn list_rows(
             ))
             .child(
                 div()
-                    .w(px(22.))
-                    .h(px(22.))
+                    .size(px(COMPACT_VISUAL_SIZE))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(visual(entry, thumb, is_dir, kind, &extension, 22., 22.)),
+                    .child(visual(
+                        entry, thumb, is_dir, kind, &extension,
+                        COMPACT_VISUAL_SIZE, COMPACT_VISUAL_SIZE, raster_size,
+                    )),
             )
             .child(
                 if renaming {
@@ -3200,7 +3355,7 @@ fn list_rows(
                                 .bordered(false)
                                 .p(px(0.))
                                 .text_size(px(11.5))
-                                .text_color(p.text)
+                                .text_color(file_ink.text)
                                 .line_height(px(16.))
                                 .h(px(16.)),
                         )
@@ -3211,7 +3366,7 @@ fn list_rows(
                         .min_w(px(80.))
                         .text_size(px(11.5))
                         .line_height(px(16.))
-                        .text_color(if selected { p.text } else { p.muted })
+                        .text_color(file_ink.text)
                         .text_ellipsis()
                         .child(SharedString::from(name))
                         .into_any_element()
@@ -3222,19 +3377,20 @@ fn list_rows(
                     let width = widths[column.index()];
                     (width > 0.).then(|| {
                         if DetailLabel::choices(column).is_some() {
-                            detail_label_cell(app, &entry.path, column, width, p, cx)
+                            detail_label_cell(app, &entry.path, column, width, &file_ink, cx)
                         } else {
                             detail_cell(
                                 detail_value(entry, column, tab.folder_counts.get(&entry.path).copied().flatten()),
-                                width, column == DetailColumn::Folders, p,
+                                width, &file_ink,
                             ).into_any_element()
                         }
                     })
                 })
-            ));
+            ))
+            .when(selected && !matches!(mode, ViewMode::Details | ViewMode::Tree), |row| row.child(active_rail(p)));
 
         if is_dir {
-            row = folder_drop_target(row, entry.path.clone(), Some(tab_id), p, cx);
+            row = folder_drop_target_with_feedback(row, entry.path.clone(), Some(tab_id), false, p, cx);
         }
 
         rows.push(row.when(app.is_cut(&entry.path), |row| row.opacity(0.48)).into_any_element());
@@ -3272,6 +3428,37 @@ fn detail_value(entry: &Entry, column: DetailColumn, folders: Option<usize>) -> 
         DetailColumn::Accessed => entry.accessed.map_or_else(|| "—".into(), fs_model::format_date),
         DetailColumn::Status | DetailColumn::Priority => String::new(),
         DetailColumn::Folders => folders.map_or_else(|| "—".into(), |count| count.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod date_column_tests {
+    use super::{detail_value, DetailColumn, Entry};
+    use std::time::{Duration, UNIX_EPOCH};
+    use chrono::{DateTime, Local};
+
+    #[test]
+    fn date_columns_show_their_own_local_hour_and_minute_or_a_dash() {
+        let base = UNIX_EPOCH + Duration::from_secs(1_720_000_000);
+        let entry = Entry {
+            path: "test.txt".into(), name: "test.txt".into(), is_dir: false, folder_shortcut: false,
+            size: 0, folder_size: None, modified: Some(base), created: Some(base + Duration::from_secs(3600)),
+            accessed: Some(base + Duration::from_secs(7200)), kind: crate::fs_model::FileKind::Document,
+            hidden: false, thumb: None, icon: None, origin: None, recycle_meta: None,
+        };
+        for (column, stamp) in [(DetailColumn::Modified, entry.modified), (DetailColumn::Created, entry.created),
+                                (DetailColumn::Accessed, entry.accessed)] {
+            let local: DateTime<Local> = stamp.unwrap().into();
+            let text = detail_value(&entry, column, None);
+            let parts: Vec<_> = text.split_whitespace().collect();
+            assert_eq!(parts.len(), 2);
+            assert!(parts[0] == local.format("%d/%m/%Y").to_string() || parts[0] == local.format("%Y-%m-%d").to_string());
+            assert_eq!(parts[1], local.format("%H:%M").to_string());
+        }
+        let missing = Entry { modified: None, created: None, accessed: None, ..entry };
+        for column in [DetailColumn::Modified, DetailColumn::Created, DetailColumn::Accessed] {
+            assert_eq!(detail_value(&missing, column, None), "—");
+        }
     }
 }
 
@@ -3327,9 +3514,10 @@ fn columns_popup(
         .into_any_element()
 }
 
-fn detail_cell(value: String, width: f32, align_right: bool, p: &Colors) -> Div {
-    div().w(px(width)).flex_shrink_0().text_size(px(10.5)).text_color(p.dim)
-        .text_ellipsis().when(align_right, |cell| cell.text_right())
+fn detail_cell(value: String, width: f32, p: &Colors) -> Div {
+    div().w(px(width)).min_w(px(0.)).flex_shrink_0()
+        .pl(px(DETAIL_TEXT_INSET)).pr(px(3.))
+        .font_family(UI_FONT).text_size(px(10.5)).text_color(p.dim).truncate()
         .child(SharedString::from(value))
 }
 
@@ -3381,7 +3569,7 @@ fn detail_label_cell(
         div().text_size(px(10.)).text_color(p.dim).child("—").into_any_element()
     };
     div().id(("file-label", column.index())).w(px(width)).h_full().min_w(px(0.)).flex_shrink_0()
-        .flex().items_center().px(px(4.)).rounded(px(4.)).cursor_pointer()
+        .flex().items_center().justify_start().pl(px(DETAIL_TEXT_INSET)).pr(px(4.)).overflow_hidden().rounded(px(4.)).cursor_pointer()
         // Keep the pointer in this cell so the parent row cannot start a file drag or selection.
         .block_mouse_except_scroll()
         .hover(|style| style.bg(p.card_hover))
@@ -3468,7 +3656,9 @@ fn visual(
     extension: &str,
     size: f32,
     thumb_width: f32,
+    raster_size: u32,
 ) -> AnyElement {
+    let compact = raster_size != GRID_RASTER_SIZE;
     if let Some(thumb) = thumb {
         // El marco toma la proporción real de la imagen y aprovecha el ancho
         // disponible de la celda; así no hay franjas ni espacio sin usar.
@@ -3484,7 +3674,7 @@ fn visual(
             box_w *= factor;
             box_h = size;
         }
-        let radius = (box_w.min(box_h) * 0.14).max(4.);
+        let radius = if compact { 2. } else { (box_w.min(box_h) * 0.14).max(4.) };
         return div()
             .w(px(box_w))
             .h(px(box_h))
@@ -3495,7 +3685,10 @@ fn visual(
     }
 
     if let Some(icon) = entry.icon.clone()
-        .or_else(|| platform::cached_shell_icon(&entry.path, is_dir, 256))
+        .or_else(|| {
+            let path = if is_dir && compact { std::path::Path::new("Folder") } else { &entry.path };
+            platform::cached_shell_icon(path, is_dir, raster_size)
+        })
         .or_else(|| (is_dir || entry.folder_shortcut).then(platform::default_folder_icon).flatten())
     {
         return div()
@@ -3506,6 +3699,7 @@ fn visual(
             .justify_center()
             .child(
                 img(icon)
+                    .when(compact, |image| image.size(px(size)))
                     .max_w_full()
                     .max_h_full()
                     .object_fit(ObjectFit::Contain),
@@ -3647,14 +3841,14 @@ fn preview_panel(app: &XoolFiles, p: &Colors, cx: &mut Context<XoolFiles>) -> An
                 div()
                     .w(px(58.))
                     .h(px(58.))
-                    .rounded(px(17.))
-                    .bg(p.card)
+                    .rounded_full()
+                    .bg(p.panel_soft)
                     .border_1()
                     .border_color(p.border_soft)
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(glyph("\u{E8A1}", 23., p.dim)),
+                    .child(glyph("\u{E8A1}", 22., p.dim)),
             )
             .child(
                 div()
@@ -3671,7 +3865,7 @@ fn preview_panel(app: &XoolFiles, p: &Colors, cx: &mut Context<XoolFiles>) -> An
                     .child(tr("Selecciona un archivo o carpeta para ver sus detalles.", "Select a file or folder to see its details.")),
             )
             .into_any_element(),
-        (Some(_), _) if app.preview_loading && !editing_selected => div()
+        (Some(_), None) if app.preview_loading && !editing_selected => div()
             .flex()
             .flex_col()
             .flex_1()
@@ -3709,12 +3903,11 @@ fn preview_panel(app: &XoolFiles, p: &Colors, cx: &mut Context<XoolFiles>) -> An
             let meta = div()
                 .flex()
                 .flex_col()
-                .gap(px(6.))
-                .p(px(10.))
+                .flex_shrink_0()
+                .gap(px(7.))
+                .p(px(11.))
                 .rounded(px(10.))
-                .bg(p.card)
-                .border_1()
-                .border_color(p.border_soft)
+                .bg(p.panel_soft)
                 .child(meta_row(tr("Nombre", "Name"), &entry.name, p))
                 .child(meta_row(tr("Tipo", "Type"), &entry.type_label(), p))
                 .child(meta_row(tr("Tamaño", "Size"), &entry.size_label(), p))
@@ -3728,13 +3921,14 @@ fn preview_panel(app: &XoolFiles, p: &Colors, cx: &mut Context<XoolFiles>) -> An
             content_area = content_area.child(
                 div()
                     .flex()
+                    .flex_shrink_0()
                     .gap(px(7.))
                     .child(
                         div()
                             .id("preview-open")
                             .flex_1()
                             .h(px(31.))
-                            .rounded(px(8.))
+                            .rounded(px(7.))
                             .bg(p.accent)
                             .text_color(p.accent_fg)
                             .text_size(px(10.5))
@@ -3756,7 +3950,7 @@ fn preview_panel(app: &XoolFiles, p: &Colors, cx: &mut Context<XoolFiles>) -> An
                             .id("preview-reveal")
                             .h(px(31.))
                             .px(px(10.))
-                            .rounded(px(8.))
+                            .rounded(px(6.))
                             .bg(p.card)
                             .border_1()
                             .border_color(p.border)
@@ -3908,6 +4102,105 @@ fn preview_text_editor(
             ))))
 }
 
+fn archive_preview(
+    app: &XoolFiles, entry: &Entry, listing: &crate::archives::Listing, p: &Colors,
+    cx: &mut Context<XoolFiles>,
+) -> AnyElement {
+    use crate::archives::{ArchiveDrag, Node};
+    const MIN_ZOOM: u16 = 80;
+    const MAX_ZOOM: u16 = 160;
+    const STEP: u16 = 10;
+    let zoom = app.archive_zoom;
+    let scale = f32::from(zoom) / 100.;
+    let row_height = (22. * scale).round();
+    let colors = *p;
+    let archive = entry.path.clone();
+    let rows = listing.visible(&app.archive_selection.expanded).len();
+    let list = gpui::uniform_list(("archive-entries", app.preview_token), rows,
+        cx.processor(move |app: &mut XoolFiles, range: Range<usize>, _, cx| {
+            let Some(PreviewContent::Archive(listing)) = &app.preview else { return Vec::new(); };
+            let selected = &app.archive_selection.indices;
+            let selection: Arc<[usize]> = selected.iter().copied().collect();
+            listing.visible(&app.archive_selection.expanded).into_iter().enumerate()
+                .skip(range.start).take(range.len()).map(|(row_index, (node, depth))| {
+                    let row = div().id(("archive-row", row_index)).flex().items_center().w_full().h(px(row_height)).text_size(px(10.5 * scale))
+                        .pl(px(6. + depth.min(10) as f32 * 10. * scale)).pr(px(6.)).gap(px(6.)).min_w(px(0.))
+                        .cursor_pointer().hover(|row| row.bg(colors.card_hover));
+                    match node {
+                        Node::Folder(path) => {
+                            let expanded = app.archive_selection.expanded.contains(path);
+                            let name = path.rsplit('/').next().unwrap_or(path).to_owned();
+                            let path = path.clone();
+                            row.child(glyph(if expanded { "\u{E70D}" } else { "\u{E76C}" }, 7.5 * scale, colors.muted))
+                                .child(glyph("\u{E8B7}", 11.5 * scale, colors.accent))
+                                .child(div().truncate().child(name))
+                                .on_click(cx.listener(move |app: &mut XoolFiles, _, _, cx| {
+                                    if !app.archive_selection.expanded.remove(&path) {
+                                        app.archive_selection.expanded.insert(path.clone());
+                                    }
+                                    cx.notify();
+                                }))
+                        }
+                        Node::File(index) => {
+                            let index = *index;
+                            let member = &listing.members[index];
+                            let is_selected = selected.contains(&index);
+                            let drag = ArchiveDrag { archive: archive.clone(), members: listing.members.clone(),
+                                indices: if is_selected { selection.clone() } else { Arc::from([index]) } };
+                            let name = member.name.clone();
+                            row.when(is_selected, |row| row.bg(colors.accent_soft))
+                                .child(div().w(px(8.)).flex_shrink_0())
+                                .child(glyph("\u{E7C3}", 10.5 * scale, colors.muted))
+                                .child(div().flex_1().min_w(px(0.)).truncate().child(name.clone()))
+                                .child(div().flex_shrink_0().text_size(px(9.5 * scale)).text_color(colors.muted)
+                                    .child(fs_model::format_size(member.size)))
+                                .on_click(cx.listener(move |app: &mut XoolFiles, event: &ClickEvent, _, cx| {
+                                    if let Some(PreviewContent::Archive(listing)) = &app.preview {
+                                        app.archive_selection.click(index, event.modifiers(), listing);
+                                        cx.notify();
+                                    }
+                                }))
+                                .on_drag(drag, move |drag, _, _, cx| cx.new(|_| DragGhost {
+                                    label: name.clone().into(), count: drag.indices.len(), colors, icon: "\u{E7C3}",
+                                }))
+                        }
+                    }
+                }).collect()
+        })).h_full();
+
+    let zoom_out = icon_button("archive-zoom-out", "icons/archive-zoom-out.svg", 13., p, false,
+        zoom > MIN_ZOOM, cx.listener(|app: &mut XoolFiles, _, _, cx| {
+            app.archive_zoom = (app.archive_zoom - STEP).max(MIN_ZOOM);
+            cx.notify();
+        })).size(px(22.)).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(
+            tr("Reducir tamaño", "Zoom out")).build(window, cx));
+    let zoom_in = icon_button("archive-zoom-in", "icons/archive-zoom-in.svg", 13., p, false,
+        zoom < MAX_ZOOM, cx.listener(|app: &mut XoolFiles, _, _, cx| {
+            app.archive_zoom = (app.archive_zoom + STEP).min(MAX_ZOOM);
+            cx.notify();
+        })).size(px(22.)).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(
+            tr("Aumentar tamaño", "Zoom in")).build(window, cx));
+
+    div().flex().flex_col().flex_1().min_h(px(100.)).gap(px(6.))
+        .child(div().flex().flex_shrink_0().items_center().justify_between().gap(px(4.))
+            .child(div().min_w(px(0.)).truncate().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD)
+                .child(tr("Contenido del archivo", "Archive contents")))
+            .child(div().flex().flex_shrink_0().items_center().gap(px(2.))
+                .child(zoom_out)
+                .child(div().min_w(px(30.)).text_center().text_size(px(10.)).text_color(p.muted)
+                    .child(format!("{zoom}%")))
+                .child(zoom_in)))
+        .child(div().flex_shrink_0().text_size(px(10.)).text_color(p.muted)
+            .child(crate::localized!(format, "{} archivos · Arrastra para extraer", "{} files · Drag to extract", listing.members.len())))
+        .when(listing.truncated, |body| body.child(div().flex_shrink_0().text_size(px(10.)).text_color(p.muted)
+            .child(tr("Se muestra una lista parcial del archivo.", "Showing a partial list of the archive."))))
+        .when(rows > 0, |body| body.child(div().flex_1().min_h(px(0.)).overflow_hidden().rounded(px(8.))
+            .border_1().border_color(p.border_soft).bg(p.card).child(list)))
+        .when(rows == 0, |body| body.child(div().text_color(p.muted)
+            .child(tr("No hay archivos para mostrar.", "No files to display."))))
+        .into_any_element()
+}
+
 fn preview_content_view(
     app: &XoolFiles,
     entry: &Entry,
@@ -3915,8 +4208,8 @@ fn preview_content_view(
     p: &Colors,
     cx: &mut Context<XoolFiles>,
 ) -> AnyElement {
-    let _ = entry;
     match content {
+        PreviewContent::Archive(listing) => archive_preview(app, entry, listing, p, cx),
         PreviewContent::Image(image) => {
             // La imagen ocupa el ancho del inspector y crece con él, igual
             // que el vídeo. La altura se deduce de la proporción real y se
@@ -3928,7 +4221,7 @@ fn preview_content_view(
             let height = (available / ratio).clamp(140.0, 420.0);
             div()
                 .w_full()
-                .rounded(px(10.))
+                .rounded(px(8.))
                 .overflow_hidden()
                 .bg(p.input)
                 .border_1()
@@ -3949,7 +4242,7 @@ fn preview_content_view(
             div()
                 .w_full()
                 .p(px(10.))
-                .rounded(px(10.))
+                .rounded(px(8.))
                 .bg(p.input)
                 .border_1()
                 .border_color(p.border_soft)
@@ -3959,11 +4252,11 @@ fn preview_content_view(
                 .child(SharedString::from(shown))
                 .into_any_element()
         }
-        PreviewContent::Folder { count, size, names } => {
+        PreviewContent::Folder { count, names } => {
             let mut card = div()
                 .w_full()
                 .p(px(11.))
-                .rounded(px(10.))
+                .rounded(px(8.))
                 .bg(p.card)
                 .border_1()
                 .border_color(p.border_soft)
@@ -3991,7 +4284,7 @@ fn preview_content_view(
                     div()
                         .text_size(px(9.5))
                         .text_color(p.dim)
-                        .child(fs_model::format_size(*size)),
+                        .child(entry.size_label()),
                 );
 
             for name in names {
@@ -4055,7 +4348,7 @@ fn preview_content_view(
         PreviewContent::Message(text) => div()
             .w_full()
             .p(px(11.))
-            .rounded(px(10.))
+            .rounded(px(8.))
             .bg(p.card)
             .border_1()
             .border_color(p.border_soft)
@@ -4140,7 +4433,7 @@ fn audio_card(
     let mut card = div()
         .w_full()
         .p(px(11.))
-        .rounded(px(12.))
+        .rounded(px(9.))
         .bg(p.input)
         .border_1()
         .border_color(p.border_soft)
@@ -4361,7 +4654,7 @@ fn video_card(
 
     let mut card = div()
         .w_full()
-        .rounded(px(12.))
+        .rounded(px(9.))
         .overflow_hidden()
         .bg(rgb(0x0a0a0c))
         .border_1()
@@ -4682,7 +4975,7 @@ fn folder_art(size: f32, p: &Colors) -> AnyElement {
 // Barra de estado
 // ---------------------------------------------------------------------------
 
-fn status_bar(app: &XoolFiles, p: &Colors, width: f32, cx: &mut Context<XoolFiles>) -> AnyElement {
+fn status_bar(app: &XoolFiles, p: &Colors, width: f32, _window: &Window, cx: &mut Context<XoolFiles>) -> AnyElement {
     let tab = app.active_tab();
     let selected = tab.selected_count();
     let selected_size = tab.selected_size();
@@ -4748,11 +5041,7 @@ fn status_bar(app: &XoolFiles, p: &Colors, width: f32, cx: &mut Context<XoolFile
                 .flex()
                 .items_center()
                 .gap(px(2.))
-                .bg(if recursive {
-                    p.accent_soft
-                } else {
-                    p.panel_soft
-                })
+                .bg(if recursive { p.accent_soft } else { p.panel_soft })
                 .text_color(if recursive { p.accent } else { p.dim })
                 .text_size(px(7.5))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -4769,8 +5058,10 @@ fn status_bar(app: &XoolFiles, p: &Colors, width: f32, cx: &mut Context<XoolFile
         );
     }
 
+    let count_size = px(10.);
     let mut elements = div()
         .h(px(26.))
+        .flex_shrink_0()
         .px(px(9.))
         .rounded(px(7.))
         .bg(if selection_active {
@@ -4789,6 +5080,7 @@ fn status_bar(app: &XoolFiles, p: &Colors, width: f32, cx: &mut Context<XoolFile
         .gap(px(6.))
         .text_size(px(10.))
         .font_weight(FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
         .text_color(if selection_active { p.accent } else { p.text });
     if selection_active {
         elements = elements
@@ -4799,7 +5091,7 @@ fn status_bar(app: &XoolFiles, p: &Colors, width: f32, cx: &mut Context<XoolFile
                 div()
                     .font_family(MONO_FONT)
                     .text_size(px(8.5))
-                    .text_color(p.accent)
+                    .text_color(p.dim)
                     .child(fs_model::format_size(selected_size)),
             );
         }
@@ -4810,7 +5102,7 @@ fn status_bar(app: &XoolFiles, p: &Colors, width: f32, cx: &mut Context<XoolFile
     let left = div()
         .flex()
         .items_center()
-        .gap(px(8.))
+        .gap(px(5.))
         .min_w(px(0.))
         .flex_shrink()
         .child(search)
@@ -4821,7 +5113,7 @@ fn status_bar(app: &XoolFiles, p: &Colors, width: f32, cx: &mut Context<XoolFile
     let folder_count = tab.root_entries().iter().filter(|entry| entry.is_dir).count();
     let file_count = total.saturating_sub(folder_count);
 
-    let mut right = div().flex().items_center().gap(px(4.));
+    let mut right = div().flex().items_center().gap(px(3.)).flex_shrink_0();
 
     if !tiny {
         let folder_toggle = div()
@@ -4831,22 +5123,24 @@ fn status_bar(app: &XoolFiles, p: &Colors, width: f32, cx: &mut Context<XoolFile
             .rounded(px(6.))
             .flex()
             .items_center()
-            .gap(px(4.))
-            .font_family(MONO_FONT)
-            .text_size(px(9.))
+            .gap(px(5.))
+            .font_family(UI_FONT)
+            .text_size(count_size)
+            .font_weight(FontWeight::SEMIBOLD)
             .text_color(if app.active_tab().show_folders { p.muted } else { p.dim })
             .when(!app.active_tab().show_folders, |style| style.opacity(0.4))
             .hover(|style| style.bg(p.card_hover).opacity(1.0))
             .cursor_pointer()
+            .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(tr("Mostrar u ocultar carpetas", "Show or hide folders")).build(window, cx))
             .on_click(cx.listener(|this: &mut XoolFiles, _: &ClickEvent, _, cx| {
                 this.toggle_folders(cx);
             }))
             .child(glyph(
-                "\u{E8B7}",
-                12.,
+                "icons/status-folder-outline.svg",
+                15.,
                 if app.active_tab().show_folders { p.accent } else { p.dim },
             ))
-            .child(SharedString::from(folder_count.to_string()));
+            .child(SharedString::from(format!("{folder_count:02}")));
 
         let file_toggle = div()
             .id("status-files")
@@ -4855,34 +5149,29 @@ fn status_bar(app: &XoolFiles, p: &Colors, width: f32, cx: &mut Context<XoolFile
             .rounded(px(6.))
             .flex()
             .items_center()
-            .gap(px(4.))
-            .font_family(MONO_FONT)
-            .text_size(px(9.))
+            .gap(px(5.))
+            .font_family(UI_FONT)
+            .text_size(count_size)
+            .font_weight(FontWeight::SEMIBOLD)
             .text_color(if app.active_tab().show_files { p.muted } else { p.dim })
             .when(!app.active_tab().show_files, |style| style.opacity(0.4))
             .hover(|style| style.bg(p.card_hover).opacity(1.0))
             .cursor_pointer()
+            .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(tr("Mostrar u ocultar archivos", "Show or hide files")).build(window, cx))
             .on_click(cx.listener(|this: &mut XoolFiles, _: &ClickEvent, _, cx| {
                 this.toggle_files(cx);
             }))
             .child(glyph(
-                "\u{E8A5}",
-                12.,
+                "icons/status-file-outline.svg",
+                15.,
                 if app.active_tab().show_files { p.accent } else { p.dim },
             ))
-            .child(SharedString::from(file_count.to_string()));
+            .child(SharedString::from(format!("{file_count:02}")));
 
-        right = right.child(folder_toggle).child(file_toggle);
+        right = right.child(folder_toggle).child(file_toggle).child(
+            div().w(px(1.)).h(px(14.)).mx(px(4.)).flex_shrink_0().bg(p.border_soft),
+        );
     }
-
-    right = right.child(
-        div()
-            .w(px(1.))
-            .h(px(18.))
-            .mx(px(5.))
-            .flex_shrink_0()
-            .bg(p.border),
-    );
 
     let (view_icon, view_label) = match app.settings.view {
         ViewMode::Grid => ("\u{E8FD}", tr("Iconos", "Icons")),
@@ -4894,17 +5183,17 @@ fn status_bar(app: &XoolFiles, p: &Colors, width: f32, cx: &mut Context<XoolFile
         div()
             .id("status-view")
             .h(px(26.))
-            .pl(px(5.)).pr(px(2.))
-            .rounded(px(5.))
+            .pl(px(7.)).pr(px(3.))
+            .rounded(px(7.))
+            .when(app.view_menu, |button| button.bg(p.card_hover))
             .flex().flex_shrink_0().items_center().gap(px(7.))
-            .when(app.view_menu, |style| style.bg(p.card_hover))
             .hover(|style| style.bg(p.card_hover))
             .cursor_pointer()
             .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(tr("Cambiar vista y tamaño", "Change view and size")).build(window, cx))
             .on_click(cx.listener(|this: &mut XoolFiles, _: &ClickEvent, _, cx| {
                 this.toggle_view_menu(cx);
             }))
-            .child(glyph(view_icon, 12., p.muted))
+            .child(glyph(view_icon, 15., p.muted))
             .when(medium, |style| style.child(
                 div().text_size(px(10.5)).text_color(p.muted).whitespace_nowrap().child(view_label)
             ))
@@ -4928,7 +5217,7 @@ fn status_bar(app: &XoolFiles, p: &Colors, width: f32, cx: &mut Context<XoolFile
         .items_center()
         .justify_between()
         .gap(px(12.))
-        .pl(px(4.))
+        .pl(px(if app.settings.status_bar_above { 8. } else { 4. }))
         .pr(px(12.))
         .bg(p.titlebar)
         .when(app.settings.status_bar_above, |bar| bar.border_b_1())
@@ -5207,6 +5496,7 @@ fn address_history_popup(
         .bg(p.panel)
         .border_1()
         .border_color(p.border)
+        .shadow_xl()
         .occlude()
         .flex()
         .flex_col()
@@ -5251,7 +5541,7 @@ fn menu_backdrop(p: &Colors, cx: &mut Context<XoolFiles>) -> AnyElement {
         .into_any_element()
 }
 
-const MENU_ITEM_HEIGHT: f32 = 26.0;
+const MENU_ITEM_HEIGHT: f32 = 28.0;
 const MENU_SEPARATOR_MARGIN: f32 = 3.0;
 const MENU_SEPARATOR_LINE: f32 = 1.0;
 const CONTEXT_MENU_PADDING: f32 = 4.0;
@@ -5320,8 +5610,8 @@ fn context_menu(
         .absolute().left(px(x)).top(px(y)).w(px(width)).h(px(height))
         .py(px(CONTEXT_MENU_PADDING))
         .flex().flex_col()
-        .bg(p.panel).border(px(CONTEXT_MENU_BORDER)).border_color(p.border)
-        .rounded(px(10.)).shadow_xl().occlude();
+        .bg(p.panel).border(px(CONTEXT_MENU_BORDER)).border_color(p.border_soft)
+        .rounded(px(10.)).shadow_lg().occlude();
 
     if !tools.is_empty() {
         popup = popup.child(div().h(px(CONTEXT_HEADER_HEIGHT)).flex_shrink_0().flex()
@@ -5964,6 +6254,10 @@ fn menu_row_element(
         MenuRow::Item(entry) => {
             let action = entry.action;
             let expandable = matches!(&action, MenuAction::ContextSubmenu(..));
+            let favorite_palette_depth = match &action {
+                MenuAction::ContextSubmenu(ContextPage::FavoriteColor, depth) => Some(*depth),
+                _ => None,
+            };
             let rotate = menu_rotation(&entry.label);
             let glyph_color = match &action {
                 MenuAction::SetFavoriteColor(_, color) => rgb(crate::settings::favorite_color(*color)),
@@ -5982,6 +6276,17 @@ fn menu_row_element(
                         .on_click(cx.listener(move |this: &mut XoolFiles, _: &ClickEvent, window, cx| {
                             this.perform_menu_action(action.clone(), window, cx);
                         }))
+                })
+                .when_some(favorite_palette_depth.filter(|_| entry.enabled), |style, depth| {
+                    style.on_hover(cx.listener(move |this: &mut XoolFiles, inside: &bool, window, cx| {
+                        // Only open on entry; crossing into the color choices must not close them.
+                        if *inside && this.context_menu.as_ref().is_some_and(|menu| {
+                            matches!(&menu.target, MenuTarget::SidebarFavorite(_))
+                                && menu.pages.get(depth) != Some(&ContextPage::FavoriteColor)
+                        }) {
+                            this.perform_menu_action(MenuAction::ContextSubmenu(ContextPage::FavoriteColor, depth), window, cx);
+                        }
+                    }))
                 })
                 .when(!entry.enabled, |style| style.opacity(0.4))
                 .child(div().w(px(17.)).h(px(17.)).flex_shrink_0()
@@ -6019,8 +6324,15 @@ fn dialog_overlay(app: &XoolFiles, p: &Colors, viewport_w: f32, viewport_h: f32,
     let card = match dialog {
         Dialog::Settings => settings_dialog(app, p, viewport_w, viewport_h, cx),
         Dialog::PermanentDelete(items) => permanent_delete_dialog(&items, p, cx),
-        Dialog::OpenMultiple(paths) => {
-            let body = div().px(px(18.)).py(px(16.)).child(crate::localized!(format, "Se abrirán {} archivos.", "This will open {} files.", paths.len())).into_any_element();
+        Dialog::OpenMultiple(_) | Dialog::OpenWorkspaceGroup(_) => {
+            let (count, title, prompt) = match &dialog {
+                Dialog::OpenMultiple(paths) => (paths.len(), tr("Abrir varios archivos", "Open multiple files"),
+                    tr("Confirma la apertura de la selección.", "Confirm that you want to open the selected files.")),
+                Dialog::OpenWorkspaceGroup(items) => (items.len(), tr("Abrir todo", "Open all"),
+                    tr("Confirma la apertura de los accesos de esta carpeta.", "Confirm opening this folder's shortcuts.")),
+                _ => unreachable!(),
+            };
+            let body = div().px(px(18.)).py(px(16.)).child(crate::localized!(format, "Se abrirán {count} elementos.", "This will open {count} items.")).into_any_element();
             let footer = div().flex().justify_end().gap(px(8.))
                 .child(secondary_button("cancel-open-many", tr("Cancelar", "Cancel"), p, cx.listener(
                     |this: &mut XoolFiles, _: &ClickEvent, window, cx| this.close_dialog(window, cx),
@@ -6029,7 +6341,7 @@ fn dialog_overlay(app: &XoolFiles, p: &Colors, viewport_w: f32, viewport_h: f32,
                     |this: &mut XoolFiles, _: &ClickEvent, window, cx| this.submit_dialog(window, cx),
                 )))
                 .into_any_element();
-            dialog_shell("\u{E8E5}", tr("Abrir varios archivos", "Open multiple files"), tr("Confirma la apertura de la selección.", "Confirm that you want to open the selected files."),
+            dialog_shell("\u{E8E5}", title, prompt,
                 (420., 400.), p, body, footer, false, cx)
         }
         Dialog::NewFolder(parent) => input_dialog(
@@ -6214,9 +6526,9 @@ fn dialog_shell(
         .flex_col()
         .bg(p.panel)
         .border_1()
-        .border_color(p.border)
+        .border_color(p.border_soft)
         .rounded(px(14.))
-        .shadow_2xl()
+        .shadow_xl()
         .occlude()
         .on_click(cx.listener(|_: &mut XoolFiles, _: &ClickEvent, _, cx| {
             cx.stop_propagation();
@@ -6235,8 +6547,8 @@ fn dialog_shell(
                     div()
                         .w(px(34.))
                         .h(px(34.))
-                        .rounded(px(10.))
-                        .bg(p.accent_soft)
+                        .rounded(px(8.))
+                        .bg(p.accent_faint)
                         .flex()
                         .items_center()
                         .justify_center()
@@ -6414,8 +6726,8 @@ fn settings_dialog(app: &XoolFiles, p: &Colors, viewport_w: f32, viewport_h: f32
         .flex_1()
         .min_h(px(0.))
         .overflow_y_scroll()
-        .px(px(18.))
-        .py(px(14.))
+        .px(px(20.))
+        .py(px(16.))
         .flex()
         .flex_col()
         .gap(px(0.));
@@ -6430,7 +6742,7 @@ fn settings_dialog(app: &XoolFiles, p: &Colors, viewport_w: f32, viewport_h: f32
     let query = search_shortcut_text(app.settings_search.read(cx).value().as_ref());
     let query = if !app.settings_nav_collapsed && query.chars().count() >= 3 { query.as_str() } else { "" };
     let input = Input::new(&app.settings_search).text_size(px(13.));
-    let mut navigation = div().id("settings-navigation").track_scroll(&app.settings_nav_scroll).flex().gap(px(2.)).p(px(10.)).bg(p.panel_soft);
+    let mut navigation = div().id("settings-navigation").track_scroll(&app.settings_nav_scroll).flex().gap(px(1.)).p(px(10.)).bg(p.panel_soft);
     navigation = navigation.w(px(nav_width)).h_full();
     navigation = if wide {
         navigation.flex_col().overflow_y_scroll()
@@ -7649,7 +7961,7 @@ fn file_details(entry: &Entry, colors: Colors, fields: crate::settings::HoverFie
     if fields.created { rows.push((tr("Creación", "Created"), "…".into())); }
     if fields.modified { rows.push((tr("Modificación", "Modified"), entry.modified_label())); }
     if fields.accessed { rows.push((tr("Último acceso", "Last accessed"), "…".into())); }
-    if fields.size { rows.push((tr("Tamaño", "Size"), if entry.is_dir { "—".into() } else { entry.size_label() })); }
+    if fields.size { rows.push((tr("Tamaño", "Size"), entry.size_label())); }
 
     move |_, cx| {
         let path = path.clone();
@@ -7923,6 +8235,32 @@ fn sidebar_preferences(search: &SettingsSearch<'_>, app: &XoolFiles, p: &Colors,
         .into_any_element()
 }
 
+const ABOUT_REPOSITORY_LABEL: &str = "github.com/VyxenApps/Xool-Files";
+const ABOUT_REPOSITORY_URL: &str = "https://github.com/VyxenApps/Xool-Files";
+
+fn about_repository_link(search: &SettingsSearch<'_>, p: &Colors) -> Div {
+    let matched = search.matches(&[ABOUT_REPOSITORY_LABEL]);
+    div().flex().min_w(px(0.)).tab_group().child(
+        div().id("about-repository-link").tab_index(0)
+            .flex().items_center().gap(px(5.)).min_w(px(0.)).max_w_full()
+            .h(px(23.)).px(px(8.)).rounded_full().border_1().border_color(p.border_soft)
+            .bg(if matched { rgba(SETTINGS_HIGHLIGHT) } else { p.card })
+            .text_size(px(12.)).text_color(p.accent).cursor_pointer()
+            .hover(|style| style.bg(p.card_hover).border_color(p.accent_soft))
+            .focus(|style| style.border_color(p.accent))
+            .on_click(|_, _, cx| cx.open_url(ABOUT_REPOSITORY_URL))
+            .on_key_down(|event, _, cx| {
+                if !event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    cx.open_url(ABOUT_REPOSITORY_URL);
+                    cx.stop_propagation();
+                }
+            })
+            .child(glyph("icons/github-mark.svg", 12., p.text))
+            .child(div().min_w(px(0.)).truncate().child(ABOUT_REPOSITORY_LABEL))
+            .child(glyph("\u{E8A7}", 10., p.accent))
+    )
+}
+
 fn settings_heading(
     search: &SettingsSearch<'_>, title: &'static str, description: &'static str, about: bool, p: &Colors,
 ) -> Div {
@@ -7935,8 +8273,10 @@ fn settings_heading(
             .when(about, |heading| heading.child(
                 search.text(div().text_size(px(12.)).text_color(p.muted),
                     tr(concat!("Xool Files · Versión ", env!("CARGO_PKG_VERSION")), concat!("Xool Files · Version ", env!("CARGO_PKG_VERSION"))))))
-            .child(search.mark(div(), &[description]).min_w(px(0.)).overflow_hidden()
-                .whitespace_nowrap().text_size(px(12.)).text_color(p.muted).child(description)))
+            .when(about, |heading| heading.child(about_repository_link(search, p)))
+            .when(!about, |heading| heading.child(
+                search.mark(div(), &[description]).min_w(px(0.)).overflow_hidden()
+                    .whitespace_nowrap().text_size(px(12.)).text_color(p.muted).child(description))))
 }
 
 fn settings_row_text(title: &'static str, description: Option<&'static str>, p: &Colors) -> Div {
@@ -8063,7 +8403,7 @@ fn tab_settings_preview(app: &XoolFiles, p: &Colors) -> Div {
                     .flex().items_center().rounded(px(8.)).border_1()
                     .border_color(if hovered || prefs.active_tab_gradient { p.accent_soft } else { p.border })
                     .bg(if hovered { p.card_hover } else { p.titlebar })
-                    .when(prefs.active_tab_gradient, |tab| apply_active_tab_gradient(tab, p, prefs.tab_gradient))
+                    .when(prefs.active_tab_gradient, |tab| apply_active_tab_gradient(tab, p, prefs.tab_gradient, &app.settings))
                     .when(left && show_close, |tab| tab.child(close()))
                     .when(!(left && show_close) && !prefs.hide_tab_icons, |tab| {
                         tab.child(tab_location_icon(app, location.unwrap_or(std::path::Path::new("")), p.accent))
@@ -8235,7 +8575,7 @@ fn appearance_settings(search: &SettingsSearch<'_>, app: &XoolFiles, p: &Colors,
                     .flex().flex_col().items_center().gap(px(5.)).cursor_pointer()
                     .hover(|style| style.bg(p.card_hover))
                     .on_click(cx.listener(move |this: &mut XoolFiles, _: &ClickEvent, _, cx| this.set_accent(color, cx)))
-                    .child(div().w(px(24.)).h(px(24.)).rounded_full().bg(rgb(color.rgb()))
+                    .child(div().w(px(24.)).h(px(24.)).rounded_full().bg(rgb(theme::theme_accent_rgb(&app.settings, color)))
                         .border_2().border_color(if selected { p.text } else { p.card }))
                     .child(search.text(div().text_size(px(11.)).text_color(if selected { p.text } else { p.muted }), label))
             })
@@ -8380,7 +8720,7 @@ fn settings_divider(p: &Colors) -> Div {
 }
 
 fn settings_surface(p: &Colors) -> Div {
-    div().flex().flex_col().flex_shrink_0().overflow_hidden().p(px(2.)).rounded(px(11.))
+    div().flex().flex_col().flex_shrink_0().overflow_hidden().p(px(2.)).rounded(px(10.))
         .border_1().border_color(p.border_soft).bg(p.card)
 }
 
@@ -8593,8 +8933,6 @@ fn toggle_row(search: &SettingsSearch<'_>,
         .flex_shrink_0()
         .px(px(12.))
         .py(px(8.))
-        .rounded(px(8.))
-        .bg(p.card)
         .when(search.matches(&[title, description]), |row| row.bg(rgba(SETTINGS_HIGHLIGHT)))
         .flex()
         .items_center()
@@ -8821,9 +9159,18 @@ fn folder_drop_target(
     element: gpui::Stateful<Div>, path: PathBuf, tab_id: Option<u64>,
     p: &Colors, cx: &mut Context<XoolFiles>,
 ) -> gpui::Stateful<Div> {
+    folder_drop_target_with_feedback(element, path, tab_id, true, p, cx)
+}
+
+fn folder_drop_target_with_feedback(
+    element: gpui::Stateful<Div>, path: PathBuf, tab_id: Option<u64>, paint_on_target: bool,
+    p: &Colors, cx: &mut Context<XoolFiles>,
+) -> gpui::Stateful<Div> {
     let internal = path.clone();
     let external = path.clone();
-    attach_drop_target(element, path, p, cx)
+    let element = bind_drop_target(element, path, cx);
+    let element = if paint_on_target { paint_drop_feedback(element, p.accent_soft) } else { element };
+    element
         .on_drag_move::<DragFiles>(cx.listener(
             move |this: &mut XoolFiles, event: &gpui::DragMoveEvent<DragFiles>, window, cx| {
                 let inside = event.bounds.contains(&event.event.position)
@@ -8841,12 +9188,21 @@ fn folder_drop_target(
 }
 
 fn attach_drop_target<E: InteractiveElement + 'static>(
-    mut element: E,
+    element: E,
     destination: PathBuf,
     p: &Colors,
     cx: &mut Context<XoolFiles>,
 ) -> E {
+    paint_drop_feedback(bind_drop_target(element, destination, cx), p.accent_soft)
+}
+
+fn bind_drop_target<E: InteractiveElement + 'static>(
+    mut element: E,
+    destination: PathBuf,
+    cx: &mut Context<XoolFiles>,
+) -> E {
     let internal_dest = destination.clone();
+    let internal_archive_destination = destination.clone();
     element = element.on_drop(cx.listener(
         move |this: &mut XoolFiles, files: &DragFiles, window, cx| {
             this.handle_internal_drop(files, internal_dest.clone(), window, cx);
@@ -8857,8 +9213,19 @@ fn attach_drop_target<E: InteractiveElement + 'static>(
             this.handle_external_drop(files, destination.clone(), window, cx);
         },
     ));
-    let hover_bg = p.accent_soft;
+    let archive_dest = internal_archive_destination;
+    element = element.on_drop(cx.listener(
+        move |this: &mut XoolFiles, drag: &crate::archives::ArchiveDrag, _, cx| {
+            this.extract_archive_drop(drag.clone(), archive_dest.clone(), cx);
+            cx.stop_propagation();
+        },
+    ));
     element
+}
+
+fn paint_drop_feedback<E: InteractiveElement>(element: E, hover_bg: Rgba) -> E {
+    element
+        .drag_over::<crate::archives::ArchiveDrag>(move |style, _, _, _| style.bg(hover_bg))
         .drag_over::<DragFiles>(move |style, _, _, _| style.bg(hover_bg))
         .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| style.bg(hover_bg))
 }
@@ -8883,9 +9250,10 @@ fn glyph_inherit(icon: &'static str, size: f32) -> Div {
     div().flex_shrink_0().font_family(ICON_FONT).text_size(px(size)).child(icon)
 }
 
-fn segment_button(
+fn toolbar_segment_button(
     id: impl Into<ElementId>,
     icon: &'static str,
+    icon_size: f32,
     label: Option<&'static str>,
     p: &Colors,
     active: bool,
@@ -8894,38 +9262,45 @@ fn segment_button(
     let mut button = div()
         .id(id)
         .h_full()
-        .px(px(if label.is_some() { 8. } else { 7. }))
+        .px(toolbar_px(if label.is_some() { 10. } else { 7. }))
         .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center()
-        .gap(px(5.))
-        .rounded(px(6.))
-        .bg(if active { p.accent_faint } else { rgba(0x00000000) })
-        .text_color(if active { p.accent } else { p.muted })
-        .text_size(px(10.5))
-        .when(active, |style| {
-            style.border_1().border_color(p.accent_soft)
-        })
-        .when(!active, |style| {
-            style.hover(|style| style.bg(p.card_hover).text_color(p.text))
-        })
+        .gap(toolbar_px(5.))
+        .rounded(toolbar_px(6.))
+        .border_1()
+        .border_color(rgba(0x00000000))
+        .font_family(UI_FONT)
+        .text_color(if active { p.text } else { p.muted })
+        .text_size(toolbar_px(TOOLBAR_LABEL_SIZE))
+        .hover(|style| style.text_color(p.text))
         .cursor_pointer()
         .on_click(handler)
-        .child(if icon.is_empty() {
-            split_glyph(if active { p.accent } else { p.muted })
-        } else {
-            glyph(icon, 11., if active { p.accent } else { p.muted })
-        });
+        .child(glyph(icon, toolbar_units(icon_size), if active { p.accent } else { p.muted }));
     if let Some(label) = label {
         button = button.child(label);
     }
     button.into_any_element()
 }
 
-fn split_glyph(color: Rgba) -> Div {
-    div().w(px(13.)).h(px(11.)).rounded(px(2.)).border_1().border_color(color)
-        .flex().justify_center().child(div().w(px(1.)).h_full().bg(color))
+fn centered_tab_plus(length: f32) -> Div {
+    let stroke = px(1.25);
+    div().size(px(length)).flex_shrink_0().child(
+        canvas(|_, _, _| (), move |bounds, (), window, _| {
+            let color = window.text_style().color;
+            let horizontal = gpui::Bounds::new(
+                gpui::point(bounds.origin.x, bounds.origin.y + (bounds.size.height - stroke) / 2.),
+                gpui::size(bounds.size.width, stroke),
+            );
+            let vertical = gpui::Bounds::new(
+                gpui::point(bounds.origin.x + (bounds.size.width - stroke) / 2., bounds.origin.y),
+                gpui::size(stroke, bounds.size.height),
+            );
+            window.paint_quad(gpui::fill(horizontal, color));
+            window.paint_quad(gpui::fill(vertical, color));
+        }).size_full(),
+    )
 }
 
 fn icon_button(
@@ -8939,13 +9314,15 @@ fn icon_button(
 ) -> gpui::Stateful<Div> {
     let mut button = div()
         .id(id)
-        .w(px(30.))
-        .h(px(30.))
+        .w(px(28.))
+        .h(px(28.))
         .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(7.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(if active { p.accent_soft } else { rgba(0x00000000) })
         .text_color(if active {
             p.accent
         } else if enabled {
@@ -8953,7 +9330,7 @@ fn icon_button(
         } else {
             p.dim
         })
-        .when(active, |style| style.bg(p.accent_soft))
+        .when(active, |style| style.bg(p.accent_faint))
         .when(enabled, |style| {
             style
                 .hover(|style| style.bg(p.card_hover).text_color(p.text))
@@ -8961,10 +9338,6 @@ fn icon_button(
                 .on_click(handler)
         })
         .when(!enabled, |style| style.opacity(0.35));
-
-    if active {
-        button = button.border_1().border_color(p.accent_soft);
-    }
 
     button.child(glyph_inherit(icon, size))
 }
@@ -8977,9 +9350,9 @@ fn primary_button(
 ) -> AnyElement {
     div()
         .id(id)
-        .h(px(31.))
+        .h(px(30.))
         .px(px(14.))
-        .rounded(px(8.))
+        .rounded(px(7.))
         .bg(p.accent)
         .text_color(p.accent_fg)
         .text_size(px(10.5))
@@ -8989,6 +9362,7 @@ fn primary_button(
         .justify_center()
         .cursor_pointer()
         .hover(|style| style.bg(p.accent_hover))
+        .active(|style| style.bg(p.accent_hover).opacity(0.95))
         .on_click(handler)
         .child(label)
         .into_any_element()
@@ -9002,19 +9376,20 @@ fn secondary_button(
 ) -> AnyElement {
     div()
         .id(id)
-        .h(px(31.))
+        .h(px(30.))
         .px(px(13.))
-        .rounded(px(8.))
+        .rounded(px(7.))
         .bg(p.card)
         .border_1()
         .border_color(p.border)
-        .text_color(p.muted)
+        .text_color(p.text)
         .text_size(px(10.5))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .hover(|style| style.bg(p.card_hover).text_color(p.text))
+        .hover(|style| style.bg(p.card_hover).border_color(p.accent_soft).text_color(p.text))
+        .active(|style| style.bg(p.card_hover).opacity(0.9))
         .on_click(handler)
         .child(label)
         .into_any_element()
@@ -9028,10 +9403,12 @@ fn danger_button(
 ) -> AnyElement {
     div()
         .id(id)
-        .h(px(31.))
+        .h(px(30.))
         .px(px(13.))
-        .rounded(px(8.))
+        .rounded(px(7.))
         .bg(p.danger)
+        .border_1()
+        .border_color(p.danger)
         .text_color(rgb(0xffffff))
         .text_size(px(10.5))
         .font_weight(FontWeight::SEMIBOLD)
@@ -9039,7 +9416,7 @@ fn danger_button(
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .hover(|style| style.opacity(0.88))
+        .hover(|style| style.bg(darken_danger(p.danger)).opacity(0.95))
         .on_click(handler)
         .child(label)
         .into_any_element()
@@ -9047,21 +9424,33 @@ fn danger_button(
 
 fn switch(value: bool, p: &Colors) -> Div {
     let selection = crate::motion::selection();
+    let track = if value { p.accent } else { p.border };
+    let thumb = if value { p.accent_fg } else { p.muted };
     div()
         .relative()
-        .w(px(32.))
-        .h(px(17.))
+        .w(px(34.))
+        .h(px(18.))
         .flex_shrink_0()
         .rounded_full()
-        .bg(if value { p.accent } else { p.border })
+        .bg(track)
         .p(px(2.))
         .flex()
         .items_center()
         .when(value, |style| style.justify_end())
         .when(!value, |style| style.justify_start())
-        .child(crate::motion::measure(selection.clone()).size(px(13.)))
-        .child(crate::motion::SlidingFill::new("switch-thumb", selection,
-            if value { p.accent_fg } else { p.muted }, px(7.)))
+        .cursor_pointer()
+        .hover(|style| style.opacity(0.92))
+        .child(crate::motion::measure(selection.clone()).size(px(14.)))
+        .child(crate::motion::SlidingFill::new("switch-thumb", selection, thumb, px(8.)))
+}
+
+fn darken_danger(hex: Rgba) -> Rgba {
+    Rgba {
+        r: (hex.r * 0.85).round(),
+        g: (hex.g * 0.85).round(),
+        b: (hex.b * 0.85).round(),
+        a: hex.a,
+    }
 }
 
 fn kind_glyph(kind: FileKind) -> &'static str {

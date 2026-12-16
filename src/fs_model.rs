@@ -168,6 +168,22 @@ impl FileKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderSize {
+    Complete(u64),
+    Partial(u64),
+    Unavailable,
+}
+
+impl FolderSize {
+    fn bytes(self) -> Option<u64> {
+        match self {
+            Self::Complete(bytes) | Self::Partial(bytes) => Some(bytes),
+            Self::Unavailable => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Entry {
     pub path: PathBuf,
@@ -175,6 +191,7 @@ pub struct Entry {
     pub is_dir: bool,
     pub folder_shortcut: bool,
     pub size: u64,
+    pub folder_size: Option<FolderSize>,
     pub modified: Option<SystemTime>,
     pub created: Option<SystemTime>,
     pub accessed: Option<SystemTime>,
@@ -214,10 +231,12 @@ impl Entry {
     }
 
     pub fn size_label(&self) -> String {
-        if self.is_dir {
-            "—".to_string()
-        } else {
-            format_size(self.size)
+        if !self.is_dir { return format_size(self.size); }
+        match self.folder_size {
+            Some(FolderSize::Complete(bytes)) => format_size(bytes),
+            Some(FolderSize::Partial(bytes)) => format!("≥ {}", format_size(bytes)),
+            None if self.recycle_meta.is_none() => "…".to_string(),
+            _ => "—".to_string(),
         }
     }
 
@@ -360,6 +379,7 @@ fn make_entry(path: PathBuf, meta: &fs::Metadata) -> Entry {
         is_dir,
         folder_shortcut,
         size: meta.len(),
+        folder_size: None,
         modified: meta.modified().ok(),
         created: meta.created().ok(),
         accessed: meta.accessed().ok(),
@@ -474,6 +494,14 @@ pub fn sort_entries(entries: &mut [Entry], key: SortKey, descending: bool) {
         }
         let order = match key {
             SortKey::Name => natural_cmp(&a.name, &b.name),
+            SortKey::Size if a.is_dir => {
+                match (a.folder_size.and_then(FolderSize::bytes), b.folder_size.and_then(FolderSize::bytes)) {
+                    (Some(a), Some(b)) => a.cmp(&b),
+                    (None, Some(_)) => return Ordering::Greater,
+                    (Some(_), None) => return Ordering::Less,
+                    (None, None) => Ordering::Equal,
+                }
+            }
             SortKey::Size => a.size.cmp(&b.size),
             SortKey::Kind => a.kind.label().cmp(b.kind.label()),
             SortKey::Modified => a.modified.cmp(&b.modified),
@@ -544,25 +572,56 @@ pub fn format_date(time: SystemTime) -> String {
     date.format(tr("%d/%m/%Y  %H:%M", "%Y-%m-%d  %H:%M")).to_string()
 }
 
-pub fn folder_summary(path: &Path, limit: usize) -> (usize, u64, Vec<String>) {
+/// Sum logical file sizes in a directory. Directory junctions and symbolic
+/// links are never traversed, so a shortcut cannot duplicate an entire tree.
+pub fn folder_size(path: &Path, cancelled: &std::sync::atomic::AtomicBool) -> Option<FolderSize> {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let Ok(meta) = fs::symlink_metadata(path) else { return Some(FolderSize::Unavailable); };
+    if !meta.is_dir() || is_reparse(&meta) { return Some(FolderSize::Unavailable); }
+    let Ok(root) = fs::read_dir(path) else { return Some(FolderSize::Unavailable); };
+    let mut pending = vec![root];
+    let mut bytes = 0u64;
+    let mut partial = false;
+    while let Some(directory) = pending.last_mut() {
+        if cancelled.load(Relaxed) { return None; }
+        let Some(item) = directory.next() else {
+            pending.pop();
+            continue;
+        };
+        let Ok(item) = item else {
+            partial = true;
+            continue;
+        };
+        let Ok(meta) = item.metadata() else {
+            partial = true;
+            continue;
+        };
+        if meta.file_type().is_symlink() { continue; }
+        if meta.is_dir() && !is_reparse(&meta) {
+            match fs::read_dir(item.path()) {
+                Ok(children) => pending.push(children),
+                Err(_) => partial = true,
+            }
+        } else if meta.is_file() {
+            bytes = bytes.saturating_add(meta.len());
+        }
+    }
+    Some(if partial { FolderSize::Partial(bytes) } else { FolderSize::Complete(bytes) })
+}
+
+pub fn folder_summary(path: &Path, limit: usize) -> (usize, Vec<String>) {
     let mut count = 0usize;
-    let mut size = 0u64;
     let mut sample = Vec::new();
     if let Ok(read) = fs::read_dir(path) {
         for item in read.flatten() {
-            let Ok(meta) = item.metadata() else {
-                continue;
-            };
             count += 1;
-            if !meta.is_dir() {
-                size = size.saturating_add(meta.len());
-            }
             if sample.len() < limit {
                 sample.push(item.file_name().to_string_lossy().into_owned());
             }
         }
     }
-    (count, size, sample)
+    (count, sample)
 }
 
 pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
@@ -692,6 +751,7 @@ pub fn scan_recycle_bin() -> ScanResult {
                             .or_else(|| metadata.as_ref().map(fs::Metadata::len))
                             .unwrap_or_default()
                     },
+                    folder_size: None,
                     modified: info
                         .as_ref()
                         .and_then(|info| info.deleted)
@@ -921,6 +981,36 @@ fn is_reparse(meta: &fs::Metadata) -> bool {
 }
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn folder_sizes_include_nested_files_and_sort_unknowns_last() {
+        use super::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let temp = tempfile::tempdir().unwrap();
+        let small = temp.path().join("Small");
+        let large = temp.path().join("Large");
+        let unknown = temp.path().join("Unknown");
+        fs::create_dir(&small).unwrap();
+        fs::create_dir(&unknown).unwrap();
+        fs::create_dir_all(large.join("Inside")).unwrap();
+        fs::write(large.join("a"), [0u8; 12]).unwrap();
+        fs::write(large.join("Inside/b"), [0u8; 20]).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let mut entries = [&small, &unknown, &large].map(|path| {
+            make_entry(path.clone(), &fs::metadata(path).unwrap())
+        });
+        entries[0].folder_size = folder_size(&small, &cancelled);
+        entries[2].folder_size = folder_size(&large, &cancelled);
+        assert_eq!(entries[0].size_label(), "0 B");
+        assert_eq!(entries[2].size_label(), "32 B");
+        for (descending, expected) in [(false, ["Small", "Large", "Unknown"]), (true, ["Large", "Small", "Unknown"])] {
+            sort_entries(&mut entries, SortKey::Size, descending);
+            assert_eq!(entries.each_ref().map(|entry| entry.name.as_str()), expected);
+        }
+        cancelled.store(true, Ordering::Relaxed);
+        assert_eq!(folder_size(&large, &cancelled), None);
+    }
 
     #[test]
     fn folder_shortcut_requires_link_signature_and_directory_attribute() {

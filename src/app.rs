@@ -3,10 +3,10 @@
 use crate::i18n::tr;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant};
 
-use futures::{channel::oneshot, future::{Either, select}};
+use futures::{SinkExt, StreamExt, channel::{mpsc, oneshot}, future::{Either, select}};
 use gpui::prelude::*;
 use gpui::{
     Along, Focusable, Bounds, Context, Entity, FocusHandle, KeyBinding, KeyDownEvent, KeystrokeEvent,
@@ -15,12 +15,13 @@ use gpui::{
 use gpui_component::input::{InputEvent, InputState};
 use notify::{Config, PollWatcher, RecursiveMode, Watcher};
 
+use crate::file_click::{FileClickScope, FileClickTracker};
 use crate::fs_model::{self, Entry, FileKind, SortKey};
 use crate::media::{self, AudioPlayback, VideoPlayer};
 use crate::sounds::{ActionSound, SoundAction};
 use crate::pane_layout::{Axis, DIVIDER, PaneLayout, PaneSession, SavedPane};
 use crate::platform::{self, DriveInfo};
-use crate::settings::{Accent, DETAIL_COLUMNS, DetailColumn, DetailLabel, Settings, ThemeMode, ViewMode};
+use crate::settings::{Accent, DETAIL_COLUMNS, DetailColumn, Settings, ThemeMode, ViewMode};
 use crate::shell_menu::{ShellClient, ShellRow, ShellRows, ShellTarget};
 use crate::shortcuts;
 use crate::theme;
@@ -122,6 +123,7 @@ pub enum Dialog {
     Settings,
     PermanentDelete(Vec<fs_model::RecycleItem>),
     OpenMultiple(Vec<PathBuf>),
+    OpenWorkspaceGroup(Vec<crate::workspaces::Item>),
     #[allow(dead_code)]
     Message {
         title: String,
@@ -184,13 +186,6 @@ impl ContextMenu {
             self.reveal_expanded.set(!self.pages.is_empty());
         }
     }
-}
-
-struct PreparedContextMenu {
-    target: ShellTarget,
-    started: Instant,
-    shell: ShellClient,
-    rows: oneshot::Receiver<ShellRows>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -323,6 +318,14 @@ impl MenuRow {
     }
 }
 
+struct FolderSizeScan(Arc<AtomicBool>);
+
+impl Drop for FolderSizeScan {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 pub struct Tab {
     pub id: u64,
     pub path: PathBuf,
@@ -343,6 +346,7 @@ pub struct Tab {
     pub compact: bool,
     pub detail_widths: [f32; DETAIL_COLUMNS],
     pub folder_counts: HashMap<PathBuf, Option<usize>>,
+    folder_size_scan: Option<FolderSizeScan>,
     pub search_query: String,
     pub recursive_search: bool,
     pub show_folders: bool,
@@ -353,8 +357,10 @@ pub struct Tab {
     pub tree_expanded: HashSet<PathBuf>,
     tree_requests: HashMap<PathBuf, u64>,
     next_tree_request: u64,
+    thumbnail_size: u32,
     thumbnail_range: std::ops::Range<usize>,
     thumbnail_task: Option<gpui::Task<()>>,
+    thumbnail_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Tab {
@@ -400,6 +406,7 @@ impl Tab {
             compact: saved.map_or(settings.compact_density, |view| view.compact),
             detail_widths: settings.detail_widths,
             folder_counts: HashMap::new(),
+            folder_size_scan: None,
             search_query: String::new(),
             recursive_search: false,
             show_folders: true,
@@ -410,18 +417,28 @@ impl Tab {
             tree_expanded: HashSet::new(),
             tree_requests: HashMap::new(),
             next_tree_request: 0,
+            thumbnail_size: 0,
             thumbnail_range: 0..0,
             thumbnail_task: None,
+            thumbnail_cancel: None,
         }
     }
 
-    fn reset_thumbnails(&mut self) {
+    fn stop_thumbnail_work(&mut self) {
+        if let Some(cancel) = self.thumbnail_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
         self.thumbnail_task = None;
+    }
+
+    fn reset_thumbnails(&mut self) {
+        self.stop_thumbnail_work();
         self.thumbnail_range = 0..0;
     }
 
     fn change_path(&mut self, path: PathBuf) {
         if self.path != path {
+            self.folder_size_scan = None;
             self.clear_tree();
             self.entries.clear();
             self.visible.clear();
@@ -636,6 +653,7 @@ struct WheelScrollMotion {
 }
 
 pub struct XoolFiles {
+    file_clicks: FileClickTracker,
     pub(crate) recently_closed_open: bool,
     recent_files_generation: u64,
     pub(crate) marquee_layouts: HashMap<u64, crate::marquee::Layout>,
@@ -678,6 +696,7 @@ pub struct XoolFiles {
     pub rename_input: Entity<InputState>,
     pub address_editing: bool,
     pub address_bounds: Option<Bounds<Pixels>>,
+    pub(crate) breadcrumb_width: Option<Pixels>,
     pub address_history_open: bool,
     pub(crate) address_history_selection: Option<usize>,
     pub(crate) address_history_scroll: gpui::ScrollHandle,
@@ -719,6 +738,9 @@ pub struct XoolFiles {
 
     pub preview_path: Option<PathBuf>,
     pub preview_loading: bool,
+    preview_cancel: Option<Arc<AtomicBool>>,
+    pub(crate) archive_selection: crate::archives::Selection,
+    pub(crate) archive_zoom: u16,
     pub(crate) image_editing: bool,
     pub(crate) preview_image_tool: Option<PreviewImageTool>,
     image_resize_generation: u64,
@@ -735,8 +757,6 @@ pub struct XoolFiles {
     context_menu_icons: VecDeque<Arc<RenderImage>>,
     pub context_menu: Option<ContextMenu>,
     context_menu_id: u64,
-    menu_hover: Option<(ShellTarget, gpui::Task<()>)>,
-    prepared_menu: Option<PreparedContextMenu>,
     pub sort_menu: bool,
     pub view_menu: bool,
     pub dialog: Option<Dialog>,
@@ -762,7 +782,9 @@ pub struct XoolFiles {
     pub applied_shortcuts: HashMap<String, String>,
     pub watcher: Option<Box<dyn Watcher>>,
     pub watched_paths: Vec<PathBuf>,
-    watch_retry_at: Option<Instant>,
+    watch_retry_at: HashMap<String, Instant>,
+    watch_visible_tabs: HashSet<u64>,
+    watch_catchup: HashSet<u64>,
     pub _subscriptions: Vec<Subscription>,
 }
 
@@ -1047,15 +1069,22 @@ impl XoolFiles {
             }
         });
 
+        let theme_entity = cx.entity().downgrade();
+        let system_theme_sub = window.observe_window_appearance(move |window, cx| {
+            let _ = theme_entity.update(cx, |this, cx| {
+                if this.settings.theme == ThemeMode::System {
+                    this.apply_current_theme(window, cx);
+                }
+            });
+        });
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
+                this.file_clicks.invalidate();
                 this.end_workspace_resize(cx);
                 let had_marquee = this.marquee.take().is_some();
                 if std::mem::take(&mut this.recently_closed_open) || had_marquee { cx.notify(); }
                 this.end_audio_seek_drag(None, cx);
                 this.end_media_volume_drag(cx);
-                this.menu_hover = None;
-                this.prepared_menu = None;
                 if this.context_menu.is_some() { this.close_context_menu(cx); }
             } else if !this.drives.is_empty() {
                 this.refresh_drive_usage(cx);
@@ -1068,6 +1097,7 @@ impl XoolFiles {
 
         let sidebar_progress = if settings.sidebar_visible { 1.0 } else { 0.0 };
         let this = Self {
+            file_clicks: FileClickTracker::default(),
             workspace_ui: crate::workspaces::PanelState::new(&settings.workspaces, window, cx),
             search_index: Arc::new(crate::search_index::SearchIndex::new(settings.search_live_index)),
             tab_gradient_reveal: crate::motion::SettingsReveal::new(settings.active_tab_gradient),
@@ -1103,6 +1133,7 @@ impl XoolFiles {
             rename_input,
             address_editing: false,
             address_bounds: None,
+            breadcrumb_width: None,
             address_history_open: false,
             address_history_selection: None,
             address_history_scroll: gpui::ScrollHandle::new(),
@@ -1143,6 +1174,9 @@ impl XoolFiles {
             undo_in_progress: false,
             preview_path: None,
             preview_loading: false,
+            preview_cancel: None,
+            archive_selection: Default::default(),
+            archive_zoom: 100,
             image_editing: false,
             preview_image_tool: None,
             image_resize_generation: 0,
@@ -1158,8 +1192,6 @@ impl XoolFiles {
             context_menu_icons: VecDeque::new(),
             context_menu: None,
             context_menu_id: 0,
-            menu_hover: None,
-            prepared_menu: None,
             sort_menu: false,
             view_menu: false,
             recently_closed_open: false,
@@ -1187,8 +1219,10 @@ impl XoolFiles {
             applied_shortcuts,
             watcher: None,
             watched_paths: Vec::new(),
-            watch_retry_at: None,
-            _subscriptions: vec![address_sub, search_sub, dialog_sub, rename_sub, activation_sub, settings_search_sub, shortcut_search_sub],
+            watch_retry_at: HashMap::new(),
+            watch_visible_tabs: HashSet::new(),
+            watch_catchup: HashSet::new(),
+            _subscriptions: vec![address_sub, search_sub, dialog_sub, rename_sub, activation_sub, system_theme_sub, settings_search_sub, shortcut_search_sub],
         };
 
         let path = this.active_tab().path.clone();
@@ -1351,15 +1385,23 @@ impl XoolFiles {
     // Vigilancia de carpetas (auto-refresco)
     // ------------------------------------------------------------------
 
+    fn watch_path_key(path: &Path) -> String {
+        let raw = path.to_string_lossy();
+        let normalized = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
+        } else {
+            raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_owned()
+        };
+        normalized.replace('/', "\\").trim_end_matches('\\').to_lowercase()
+    }
+
     fn active_watch_paths(&self) -> Vec<PathBuf> {
-        let mut paths: Vec<PathBuf> = Vec::new();
-        for pane in &self.panes {
-            let path = pane.active_tab().path.clone();
-            if !fs_model::is_recycle_bin(&path) && !paths.contains(&path) {
-                paths.push(path);
-            }
-        }
-        paths
+        let mut keys = HashSet::new();
+        self.panes.iter().map(Pane::active_tab)
+            .filter(|tab| !fs_model::is_recycle_bin(&tab.path))
+            .filter(|tab| keys.insert(Self::watch_path_key(&tab.path)))
+            .map(|tab| tab.path.clone())
+            .collect()
     }
 
     fn start_watcher(&mut self, cx: &mut Context<Self>) {
@@ -1375,9 +1417,9 @@ impl XoolFiles {
                     dirty.1 |= event.need_rescan();
                     for path in event.paths {
                         if let Some(parent) = path.parent() {
-                            dirty.0.insert(parent.to_path_buf());
+                            dirty.0.insert(Self::watch_path_key(parent));
                         }
-                        dirty.0.insert(path);
+                        dirty.0.insert(Self::watch_path_key(&path));
                     }
                 }
                 Err(_) => dirty.1 = true,
@@ -1392,9 +1434,10 @@ impl XoolFiles {
 
         cx.spawn(async move |this, cx| {
             let mut pending = HashSet::new();
+            let mut next_fallback = Instant::now();
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(240))
+                    .timer(Duration::from_millis(180))
                     .await;
                 let (directories, rescan) = {
                     let Ok(mut dirty) = dirty.lock() else {
@@ -1402,7 +1445,15 @@ impl XoolFiles {
                     };
                     std::mem::take(&mut *dirty)
                 };
+                let check_fallback = Instant::now() >= next_fallback;
+                if check_fallback { next_fallback = Instant::now() + Duration::from_secs(2); }
                 if this.update(cx, |this, cx| {
+                    if rescan {
+                        if let Some(watcher) = &mut this.watcher {
+                            for path in this.watched_paths.drain(..) { let _ = watcher.unwatch(&path); }
+                        }
+                        this.watch_retry_at.clear();
+                    }
                     this.sync_watcher();
                     if this.cut_clipboard.as_ref().is_some_and(|(sequence, _)| *sequence != platform::clipboard_sequence()) {
                         this.cut_clipboard = None;
@@ -1411,15 +1462,25 @@ impl XoolFiles {
                     let mut ready = Vec::new();
                     for pane in &this.panes {
                         let tab = pane.active_tab();
-                        if rescan || directories.contains(&tab.path) {
-                            pending.insert(tab.id);
+                        if fs_model::is_recycle_bin(&tab.path) { continue; }
+                        let key = Self::watch_path_key(&tab.path);
+                        let missed_watch = check_fallback && !this.watched_paths.iter()
+                            .any(|path| Self::watch_path_key(path) == key);
+                        let target = (tab.id, key);
+                        if rescan || missed_watch || directories.contains(&target.1)
+                            || this.watch_catchup.contains(&tab.id)
+                        {
+                            pending.insert(target.clone());
                         }
-                        if !tab.loading && pending.remove(&tab.id) {
+                        if !tab.loading && !tab.needs_scan && pending.remove(&target) {
                             ready.push(tab.id);
                         }
                     }
-                    pending.retain(|id| this.panes.iter().any(|pane| pane.active_tab().id == *id));
-                    for id in ready { this.start_scan_tab(id, cx); }
+                    pending.retain(|(id, key)| this.panes.iter().any(|pane| {
+                        let tab = pane.active_tab();
+                        tab.id == *id && Self::watch_path_key(&tab.path) == *key
+                    }));
+                    for id in ready { this.scan_tab(id, true, cx); }
                 }).is_err() {
                     break;
                 }
@@ -1430,27 +1491,44 @@ impl XoolFiles {
 
     /// Sincroniza las carpetas vigiladas con las pestañas activas.
     pub fn sync_watcher(&mut self) {
-        let paths = self.active_watch_paths();
-        if paths == self.watched_paths
-            || self.watch_retry_at.is_some_and(|retry| Instant::now() < retry)
-        {
-            return;
+        // Keep hidden tabs idle. On their return, catch changes that happened
+        // while they were not watched, even if a split shares the same folder.
+        let visible: HashSet<_> = self.panes.iter().map(Pane::active_tab)
+            .filter(|tab| !fs_model::is_recycle_bin(&tab.path))
+            .map(|tab| tab.id).collect();
+        self.watch_catchup.retain(|id| visible.contains(id));
+        for tab in self.panes.iter().map(Pane::active_tab) {
+            if visible.contains(&tab.id) && !self.watch_visible_tabs.contains(&tab.id)
+                && !tab.needs_scan
+            {
+                self.watch_catchup.insert(tab.id);
+            }
         }
-        let Some(watcher) = &mut self.watcher else {
-            return;
-        };
+        self.watch_visible_tabs = visible;
+
+        let paths = self.active_watch_paths();
+        if paths == self.watched_paths { return; }
+        let Some(watcher) = &mut self.watcher else { return; };
+        let keys: HashSet<_> = paths.iter().map(|path| Self::watch_path_key(path)).collect();
         self.watched_paths.retain(|path| {
-            if paths.contains(path) { return true; }
+            if keys.contains(&Self::watch_path_key(path)) { return true; }
             let _ = watcher.unwatch(path);
             false
         });
-        self.watch_retry_at = None;
+        self.watch_retry_at.retain(|key, _| keys.contains(key));
+        let now = Instant::now();
         for path in paths {
-            if self.watched_paths.contains(&path) { continue; }
+            let key = Self::watch_path_key(&path);
+            if self.watched_paths.iter().any(|path| Self::watch_path_key(path) == key)
+                || self.watch_retry_at.get(&key).is_some_and(|next| now < *next)
+            {
+                continue;
+            }
             if watcher.watch(&path, RecursiveMode::NonRecursive).is_ok() {
                 self.watched_paths.push(path);
+                self.watch_retry_at.remove(&key);
             } else {
-                self.watch_retry_at = Some(Instant::now() + Duration::from_secs(2));
+                self.watch_retry_at.insert(key, now + Duration::from_secs(2));
             }
         }
     }
@@ -1835,6 +1913,7 @@ impl XoolFiles {
             self.toast(crate::localized!(format, "No se encontró la carpeta: {}", "Folder not found: {}", path.display()), ToastTone::Error, cx);
             return;
         }
+        self.file_clicks.invalidate();
         Self::set_navigation_path(self.active_tab_mut(), &path);
         self.active_tab_mut().search_query.clear();
         self.active_tab_mut().recursive_search = false;
@@ -1886,6 +1965,7 @@ impl XoolFiles {
         let Some((index, path)) = target else {
             return;
         };
+        self.file_clicks.invalidate();
         {
             let tab = self.active_tab_mut();
             tab.hist_index = index;
@@ -1927,6 +2007,12 @@ impl XoolFiles {
     }
 
     pub fn start_scan_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        self.scan_tab(tab_id, false, cx);
+    }
+
+    fn scan_tab(&mut self, tab_id: u64, preserve_tree: bool, cx: &mut Context<Self>) {
+        self.sync_watcher();
+        self.watch_catchup.remove(&tab_id);
         let show_hidden = self.settings.show_hidden;
         let ignore_accents = self.settings.search_ignore_accents;
         let (path, token, sort, sort_desc, query, recursive) = {
@@ -1935,6 +2021,7 @@ impl XoolFiles {
             };
             tab.needs_scan = false;
             tab.folder_counts.clear();
+            tab.folder_size_scan = None;
             tab.scan_token = tab.scan_token.wrapping_add(1);
             tab.loading = true;
             tab.error = None;
@@ -1967,7 +2054,7 @@ impl XoolFiles {
                 let error = result.error.clone();
                 let preview_path = this.preview_path.clone();
                 let ignore_accents = this.settings.search_ignore_accents;
-                let refresh_image_preview;
+                let refresh_selected_preview;
                 {
                     let Some(tab) = this.tab_by_id_mut(tab_id) else {
                         return;
@@ -1980,11 +2067,11 @@ impl XoolFiles {
                         .map(|entry| (entry.path.as_path(), entry))
                         .collect();
                     let mut entries = result.entries;
-                    refresh_image_preview = preview_path.as_ref().is_some_and(|path| {
+                    refresh_selected_preview = preview_path.as_ref().is_some_and(|path| {
                         let previous = tab.entry_for(path);
                         let next = entries.iter().find(|entry| &entry.path == path);
                         matches!((previous, next), (Some(old), Some(new))
-                            if old.kind == FileKind::Image
+                            if (old.kind == FileKind::Image || crate::archives::supports(path))
                                 && (old.modified != new.modified || old.size != new.size))
                     });
                     for entry in &mut entries {
@@ -1999,7 +2086,27 @@ impl XoolFiles {
                     if tab.sort != sort || tab.sort_desc != sort_desc {
                         fs_model::sort_entries(&mut entries, tab.sort, tab.sort_desc);
                     }
-                    tab.clear_tree();
+                    if preserve_tree && tab.view == ViewMode::Tree && !recursive
+                        && result.error.is_none() && !tab.tree_expanded.is_empty()
+                    {
+                        let roots = entries.iter().filter(|entry| entry.is_dir)
+                            .map(|entry| entry.path.clone()).collect::<HashSet<_>>();
+                        let base = &tab.path;
+                        let under_existing_root = |path: &Path| {
+                            path.strip_prefix(base).ok()
+                                .and_then(|relative| relative.components().next())
+                                .is_some_and(|head| roots.contains(&base.join(head.as_os_str())))
+                        };
+                        tab.tree_expanded.retain(|path| under_existing_root(path));
+                        tab.tree_requests.retain(|path, _| under_existing_root(path));
+                        if let Some(old_roots) = tab.tree_root_count {
+                            tab.tree_root_count = Some(entries.len());
+                            entries.extend(tab.entries.drain(old_roots..)
+                                .filter(|entry| under_existing_root(&entry.path)));
+                        }
+                    } else {
+                        tab.clear_tree();
+                    }
                     tab.entries = entries;
                     tab.refresh_filter(ignore_accents);
                     tab.loading = false;
@@ -2014,7 +2121,7 @@ impl XoolFiles {
                 } else if let Some(error) = error {
                     this.toast(error, ToastTone::Error, cx);
                 }
-                if refresh_image_preview { this.preview_path = None; }
+                if refresh_selected_preview { this.preview_path = None; }
                 this.refresh_preview(cx);
                 cx.notify();
             })
@@ -2027,7 +2134,7 @@ impl XoolFiles {
         self.start_scan_active(cx);
     }
 
-    fn refresh_directories(&mut self, directories: &[PathBuf], cx: &mut Context<Self>) {
+    pub(crate) fn refresh_directories(&mut self, directories: &[PathBuf], cx: &mut Context<Self>) {
         if directories.iter().any(|path| fs_model::is_recycle_bin(path))
             && let Some(item) = self.quick.iter_mut()
                 .find(|item| fs_model::is_recycle_bin(&item.path))
@@ -2253,6 +2360,63 @@ impl XoolFiles {
         cx.notify();
     }
 
+    pub(crate) fn note_file_view_mouse_down(&mut self, button: gpui::MouseButton) {
+        self.file_clicks.mouse_down(button == gpui::MouseButton::Left);
+    }
+
+    pub(crate) fn handle_file_view_click(
+        &mut self,
+        tab_id: u64,
+        path: PathBuf,
+        event: &gpui::ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !event.standard_click() {
+            self.file_clicks.invalidate();
+            return;
+        }
+        let Some((pane, tab_index)) = self.tab_position(tab_id) else {
+            self.file_clicks.invalidate();
+            return;
+        };
+        if self.panes[pane].active != tab_index {
+            self.file_clicks.invalidate();
+            return;
+        }
+        if self.active_pane != pane {
+            self.activate_pane(pane, window, cx);
+        }
+        let tab = self.active_tab();
+        let Some(entry) = tab.entry_for(&path) else {
+            self.file_clicks.invalidate();
+            return;
+        };
+        let single_click = self.settings.single_click_files
+            && !fs_model::is_recycle_bin(&tab.path)
+            && !entry.is_dir
+            && !entry.folder_shortcut;
+        let scope = FileClickScope {
+            pane,
+            tab: tab_id,
+            folder: tab.path.clone(),
+            view: tab.view as u8,
+        };
+        let modifiers = event.modifiers();
+        if self.file_clicks.should_open(
+            scope,
+            &path,
+            event.click_count(),
+            !event.is_keyboard(),
+            modifiers.modified(),
+            single_click,
+        ) {
+            self.activate_entry(path, modifiers, window, cx);
+        } else {
+            self.click_file_view_entry(path, modifiers, window, cx);
+        }
+    }
+
     pub(crate) fn click_file_view_entry(
         &mut self,
         path: PathBuf,
@@ -2349,7 +2513,7 @@ impl XoolFiles {
         }
     }
 
-    fn open_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    pub(crate) fn open_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let opened = platform::open(&path);
         let generation = self.recent_files_generation;
         cx.spawn(async move |this, cx| {
@@ -2620,6 +2784,12 @@ impl XoolFiles {
         self.preview_path = Some(path.clone());
         self.discard_preview();
         self.preview_loading = true;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.preview_cancel = Some(cancel.clone());
+        // Reuse the visible tile immediately; replace it with the sharp preview.
+        if entry.kind == FileKind::Image {
+            self.preview = entry.thumb.clone().map(PreviewContent::Image);
+        }
 
         if entry.kind == FileKind::Audio {
             self.audio = Some(AudioPlayback::new(
@@ -2627,11 +2797,12 @@ impl XoolFiles {
                 self.settings.audio_volume,
             ));
             let audio_path = entry.path.clone();
+            let analysis_cancel = cancel.clone();
             let this = cx.entity().downgrade();
             cx.spawn(async move |_, cx| {
                 let track = cx
                     .background_executor()
-                    .spawn(async move { media::analyze_audio(&audio_path) })
+                    .spawn(async move { media::analyze_audio(&audio_path, &analysis_cancel) })
                     .await;
                 this.update(cx, |this, cx| {
                     if this.preview_token == token {
@@ -2673,11 +2844,24 @@ impl XoolFiles {
             let content = cx
                 .background_executor()
                 .spawn(async move {
-                    thumbs::preview(&entry.path, entry.is_dir, entry.kind, 720)
+                    (!cancel.load(Ordering::Acquire))
+                        .then(|| thumbs::preview(&entry.path, entry.is_dir, entry.kind, 720, &cancel))
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if this.preview_token == token {
+                if this.preview_token == token && let Some(content) = content {
+                    if !matches!(&content, PreviewContent::Image(_))
+                        && matches!(&this.preview, Some(PreviewContent::Image(_)))
+                    {
+                        this.preview_loading = false;
+                        cx.notify();
+                        return;
+                    }
+                    if let Some(PreviewContent::Image(old)) = this.preview.take()
+                        && !matches!(&content, PreviewContent::Image(next) if Arc::ptr_eq(&old, next))
+                    {
+                        this.image_drops.push(old);
+                    }
                     this.preview = Some(content);
                     this.preview_loading = false;
                     cx.notify();
@@ -2703,6 +2887,10 @@ impl XoolFiles {
 
     /// Suelta el contenido de la vista previa y libera su textura.
     fn discard_preview(&mut self) {
+        if let Some(cancel) = self.preview_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.archive_selection = Default::default();
         if let Some(PreviewContent::Image(image)) = self.preview.take() {
             self.image_drops.push(image);
         }
@@ -2851,6 +3039,7 @@ impl XoolFiles {
         &mut self,
         tab_id: u64,
         range: std::ops::Range<usize>,
+        raster_size: u32,
         cx: &mut Context<Self>,
     ) {
         let Some(tab) = self.tab_by_id_mut(tab_id) else { return };
@@ -2858,17 +3047,31 @@ impl XoolFiles {
         if range.is_empty() || range.start >= tab.visible.len() {
             return;
         }
-        if tab.thumbnail_range.start <= range.start && tab.thumbnail_range.end >= range.end {
+        let size_changed = tab.thumbnail_size != raster_size;
+        if !size_changed && tab.thumbnail_range.start <= range.start && tab.thumbnail_range.end >= range.end {
             return;
         }
 
+        let previous = tab.thumbnail_range.clone();
+        tab.stop_thumbnail_work();
+        tab.thumbnail_size = raster_size;
         let start = range.start.saturating_sub(12);
         let end = range.end.saturating_add(12).min(tab.visible.len());
         tab.thumbnail_range = start..end;
-        let retained: HashSet<_> = tab.visible[start..end].iter().copied().collect();
         let mut expired = Vec::new();
-        for (index, entry) in tab.entries.iter_mut().enumerate() {
-            if (entry.thumb.is_some() || entry.icon.is_some()) && !retained.contains(&index) {
+        if size_changed || previous.is_empty() {
+            // A changed filter/scan invalidates position indexes; reconcile once.
+            let retained: HashSet<_> = tab.visible[start..end].iter().copied().collect();
+            for (index, entry) in tab.entries.iter_mut().enumerate() {
+                if size_changed || !retained.contains(&index) {
+                    expired.extend(entry.thumb.take());
+                    entry.icon = None;
+                }
+            }
+        } else {
+            // Scrolling alone changes only the old window, not the whole folder.
+            for position in previous.filter(|&position| position < start || position >= end) {
+                let entry = &mut tab.entries[tab.visible[position]];
                 expired.extend(entry.thumb.take());
                 entry.icon = None;
             }
@@ -2879,31 +3082,41 @@ impl XoolFiles {
             .chain(tab.visible[start..range.start].iter())
             .filter_map(|&index| {
                 let entry = &tab.entries[index];
-                ((grid || !entry.is_dir) && entry.thumb.is_none() && entry.icon.is_none())
+                (entry.thumb.is_none() && entry.icon.is_none())
                     .then(|| (index, entry.path.clone(), entry.is_dir, entry.kind))
             })
             .collect();
-        tab.thumbnail_task = None;
-        self.image_drops.extend(expired);
         if requests.is_empty() {
+            self.image_drops.extend(expired);
             return;
         }
+        let cancel = Arc::new(AtomicBool::new(false));
+        tab.thumbnail_cancel = Some(cancel.clone());
+        self.image_drops.extend(expired);
 
         let entity = cx.entity().downgrade();
         let task = cx.spawn(async move |_, cx| {
             // Entrega primero los elementos visibles. Cada lote comparte un
             // viaje al ejecutor y una sola actualización de la interfaz.
-            for batch in requests.chunks(6) {
+            for batch in requests.chunks(4) {
+                let worker_cancel = cancel.clone();
                 let batch = batch.to_vec();
                 let visuals = cx.background_executor().spawn(async move {
-                    batch.into_iter().map(|(index, path, is_dir, kind)| {
-                        let (thumb, icon) = thumbs::entry_visual(&path, is_dir, kind, 256);
+                    batch.into_iter()
+                        .take_while(|_| !worker_cancel.load(Ordering::Acquire))
+                        .map(|(index, path, is_dir, kind)| {
+                        let (thumb, icon) = if is_dir && !grid {
+                            (None, platform::shell_icon(Path::new("Folder"), true, raster_size))
+                        } else {
+                            thumbs::entry_visual_cancellable(&path, is_dir, kind, raster_size, &worker_cancel)
+                        };
                         (index, path, thumb, icon)
                     }).collect::<Vec<_>>()
                 }).await;
 
                 if entity.update(cx, |this, cx| {
                     let Some(tab) = this.tab_by_id_mut(tab_id) else { return };
+                    if cancel.load(Ordering::Acquire) || tab.thumbnail_size != raster_size { return; }
                     let mut changed = false;
                     for (index, path, thumb, icon) in visuals {
                         if let Some(entry) = tab.entries.get_mut(index)
@@ -2933,6 +3146,7 @@ impl XoolFiles {
         for pane in &mut self.panes {
             for (index, tab) in pane.tabs.iter_mut().enumerate() {
                 if index == pane.active { continue; }
+                tab.folder_size_scan = None;
                 if !tab.thumbnail_range.is_empty() {
                     tab.reset_thumbnails();
                     for entry in &mut tab.entries {
@@ -3839,8 +4053,10 @@ impl XoolFiles {
         self.dialog = None;
         self.rename_tab = Some(self.active_tab().id);
         self.rename_path = Some(path);
+        let selection_background = theme::rename_selection_background(&self.settings).map(Into::into);
         self.rename_input.update(cx, |state, cx| {
             state.set_value(name, window, cx);
+            state.set_selection_background(selection_background, cx);
             state.select_prefix(stem_end, cx);
             state.focus(window, cx);
         });
@@ -4049,6 +4265,10 @@ impl XoolFiles {
             Dialog::OpenMultiple(paths) => {
                 self.close_dialog(window, cx);
                 for path in paths { self.open_file(path, cx); }
+            }
+            Dialog::OpenWorkspaceGroup(items) => {
+                self.close_dialog(window, cx);
+                self.open_workspace_group_items(items, window, cx);
             }
             Dialog::PermanentDelete(items) => {
                 self.close_dialog(window, cx);
@@ -4354,69 +4574,6 @@ impl XoolFiles {
     // Menú contextual
     // ------------------------------------------------------------------
 
-    pub fn hover_file_context_menu(
-        &mut self, tab_id: u64, path: &Path, hovered: bool,
-        window: &mut Window, cx: &mut Context<Self>,
-    ) {
-        let Some((pane, tab)) = self.tab_position(tab_id) else { return };
-        let tab = &self.panes[pane].tabs[tab];
-        if fs_model::is_recycle_bin(&tab.path) { return; }
-        let target = ShellTarget::Selection(if tab.selection.contains(path) {
-            tab.selected_paths()
-        } else {
-            vec![path.to_path_buf()]
-        });
-        self.hover_context_menu(target, hovered, window, cx);
-    }
-
-    pub fn hover_location_context_menu(
-        &mut self, path: &Path, hovered: bool, window: &Window, cx: &mut Context<Self>,
-    ) {
-        self.hover_context_menu(ShellTarget::SidebarLocation(path.to_path_buf()), hovered, window, cx);
-    }
-
-    fn hover_context_menu(
-        &mut self, target: ShellTarget, hovered: bool, window: &Window, cx: &mut Context<Self>,
-    ) {
-        if !hovered {
-            if self.menu_hover.as_ref().is_some_and(|(pending, _)| *pending == target) {
-                self.menu_hover = None;
-            }
-            if self.prepared_menu.as_ref().is_some_and(|ready| ready.target == target) {
-                self.prepared_menu = None;
-            }
-            return;
-        }
-        if !self.settings.shell_menu_actions || self.context_menu.is_some() || self.dialog.is_some()
-            || cx.has_active_drag() || !window.is_window_active()
-        {
-            return;
-        }
-        if self.menu_hover.as_ref().is_some_and(|(pending, _)| *pending == target)
-            || self.prepared_menu.as_ref().is_some_and(|ready| {
-                ready.target == target && ready.started.elapsed() < Duration::from_secs(4)
-            })
-        {
-            return;
-        }
-        let pending = target.clone();
-        let owner = platform::hwnd_value(window);
-        let task = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(140)).await;
-            let _ = this.update(cx, |this, cx| {
-                this.menu_hover = None;
-                if this.context_menu.is_some() || this.dialog.is_some() || cx.has_active_drag() {
-                    return;
-                }
-                let (shell, rows) = ShellClient::start(owner, pending.clone());
-                this.prepared_menu = Some(PreparedContextMenu {
-                    target: pending, started: Instant::now(), shell, rows,
-                });
-            });
-        });
-        self.menu_hover = Some((target, task));
-    }
-
     pub fn open_pane_context_menu(
         &mut self,
         tab_id: u64,
@@ -4458,7 +4615,6 @@ impl XoolFiles {
             }
             _ => None,
         };
-        self.menu_hover = None;
         self.dismiss_context_menu();
         self.sort_menu = false;
         self.context_menu_id = self.context_menu_id.wrapping_add(1);
@@ -4469,22 +4625,10 @@ impl XoolFiles {
             shell: None, loading: None,
         };
         if let Some(target) = system_target.filter(|_| self.settings.shell_menu_actions) {
-            let (shell, mut receiver) = self.prepared_menu.take()
-                .filter(|ready| ready.target == target && ready.started.elapsed() < Duration::from_secs(4))
-                .map(|ready| (ready.shell, ready.rows))
-                .unwrap_or_else(|| ShellClient::start(platform::hwnd_value(window), target));
+            let (shell, receiver) = ShellClient::start(platform::hwnd_value(window), target);
             menu.shell = Some(shell);
-            match receiver.try_recv() {
-                Ok(Some(mut rows)) => {
-                    reuse_menu_icons(&mut rows, &mut self.context_menu_icons, &mut self.image_drops);
-                    menu.system_rows = Some(rows);
-                }
-                Ok(None) => {
-                    menu.system_rows = None;
-                    menu.loading = Some(load_shell_rows(menu.id, None, receiver, cx));
-                }
-                Err(_) => { menu.shell = None; }
-            }
+            menu.system_rows = None;
+            menu.loading = Some(load_shell_rows(menu.id, None, receiver, cx));
         }
         self.context_menu = Some(menu);
         self.focus_root(window);
@@ -4542,7 +4686,7 @@ impl XoolFiles {
                 let rotation = matches!(action, MenuAction::RotateImage(_));
                 let paths = if rotation { self.active_tab().selected_paths() } else { Vec::new() };
                 let result = self.context_menu.as_ref().and_then(|menu| menu.shell.as_ref())
-                    .map(|shell| shell.invoke(offset, rotation));
+                    .map(|shell| shell.invoke(offset));
                 self.dismiss_context_menu();
                 cx.notify();
                 if let Some(result) = result {
@@ -4686,8 +4830,7 @@ impl XoolFiles {
                 }
             }
             if changed {
-                tab.thumbnail_task = None;
-                tab.thumbnail_range = 0..0;
+                tab.reset_thumbnails();
                 affected_tabs.push(tab.id);
             }
         }
@@ -4923,6 +5066,13 @@ impl XoolFiles {
     fn restore_folder_view(&mut self) {
         let tab = self.active_tab();
         let (view, scale, compact) = (tab.view, tab.icon_scale, tab.compact);
+        let scope = FileClickScope {
+            pane: self.active_pane,
+            tab: tab.id,
+            folder: tab.path.clone(),
+            view: view as u8,
+        };
+        self.file_clicks.retain_scope(&scope);
         (self.settings.view, self.settings.icon_scale, self.settings.compact_density) =
             (view, scale, compact);
         self.zoom_animation = None;
@@ -5210,6 +5360,83 @@ impl XoolFiles {
         let left = left + if self.settings.workspaces.right { 0.0 } else { workspace_w };
         let width = (viewport_w - sidebar_w - preview_w - workspace_w).max(0.0);
         (left, width)
+    }
+
+    pub fn load_folder_sizes(&mut self, tab_id: u64, range: std::ops::Range<usize>, cx: &mut Context<Self>) {
+        let show_size_column = self.settings.detail_column_visible[DetailColumn::Size.index()];
+        let preview = (self.settings.show_preview && self.preview_fits && self.active_tab().id == tab_id)
+            .then(|| self.active_tab().primary_path()).flatten();
+        let Some(tab) = self.tab_by_id_mut(tab_id) else { return; };
+        let measure_list = tab.sort == SortKey::Size
+            || show_size_column && matches!(tab.view, ViewMode::Details | ViewMode::Tree);
+        if !measure_list && preview.is_none() {
+            tab.folder_size_scan = None;
+            return;
+        }
+        if tab.loading || tab.folder_size_scan.is_some() || fs_model::is_recycle_bin(&tab.path) { return; }
+
+        let mut seen = HashSet::new();
+        let mut paths = Vec::new();
+        let mut queue = |entry: &Entry| {
+            if entry.is_dir && entry.folder_size.is_none() && seen.insert(entry.path.as_path().to_path_buf()) {
+                paths.push(entry.path.clone());
+            }
+        };
+        if let Some(path) = preview && let Some(entry) = tab.entry_for(&path) {
+            queue(entry);
+        }
+        if measure_list {
+            for &index in tab.visible.get(range.start..range.end.min(tab.visible.len())).unwrap_or_default() {
+                queue(&tab.entries[index]);
+            }
+            if !tab.recursive_search || tab.sort == SortKey::Size {
+                for &index in &tab.visible { queue(&tab.entries[index]); }
+            }
+        }
+        if paths.is_empty() { return; }
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        tab.folder_size_scan = Some(FolderSizeScan(cancelled.clone()));
+        let worker_cancelled = cancelled.clone();
+        let (mut sender, mut receiver) = mpsc::channel(1);
+        cx.background_executor().spawn(async move {
+            let mut batch = HashMap::new();
+            let mut update_at = Instant::now();
+            for path in paths {
+                if worker_cancelled.load(Ordering::Relaxed) { return; }
+                let Some(size) = fs_model::folder_size(&path, &worker_cancelled) else { return; };
+                batch.insert(path, size);
+                if Instant::now() >= update_at {
+                    if sender.send(std::mem::take(&mut batch)).await.is_err() { return; }
+                    update_at = Instant::now() + Duration::from_millis(130);
+                }
+            }
+            if !batch.is_empty() { let _ = sender.send(batch).await; }
+        }).detach();
+
+        cx.spawn(async move |this, cx| {
+            while let Some(sizes) = receiver.next().await {
+                if cancelled.load(Ordering::Relaxed) { return; }
+                if this.update(cx, |this, cx| {
+                    let ignore_accents = this.settings.search_ignore_accents;
+                    let Some(tab) = this.tab_by_id_mut(tab_id) else { return; };
+                    for entry in &mut tab.entries {
+                        if let Some(&size) = sizes.get(&entry.path) { entry.folder_size = Some(size); }
+                    }
+                    if tab.sort == SortKey::Size {
+                        tab.sort_entries();
+                        tab.refresh_filter(ignore_accents);
+                    }
+                    cx.notify();
+                }).is_err() { return; }
+            }
+            if !cancelled.load(Ordering::Relaxed) {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(tab) = this.tab_by_id_mut(tab_id) { tab.folder_size_scan = None; }
+                    cx.notify();
+                });
+            }
+        }).detach();
     }
 
     pub fn load_folder_counts(&mut self, tab_id: u64, range: std::ops::Range<usize>, cx: &mut Context<Self>) {
@@ -5632,6 +5859,10 @@ impl XoolFiles {
     pub fn set_theme(&mut self, theme_mode: ThemeMode, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.theme = theme_mode;
         self.settings.save();
+        self.apply_current_theme(window, cx);
+    }
+
+    fn apply_current_theme(&self, window: &mut Window, cx: &mut Context<Self>) {
         let mode = if theme::is_dark(&self.settings) {
             gpui_component::ThemeMode::Dark
         } else {
@@ -5734,6 +5965,7 @@ impl XoolFiles {
         if view == previous && (scale - self.settings.icon_scale).abs() < 0.0001 {
             return;
         }
+        self.file_clicks.invalidate();
         self.settings.view = view;
         self.settings.icon_scale = scale;
         if view != previous {
@@ -6436,6 +6668,7 @@ impl Render for XoolFiles {
                 gpui::WindowBackgroundAppearance::Opaque
             });
         }
+        self.sync_watcher();
         if self.panes.iter().any(|pane| pane.active_tab().needs_scan) {
             let pending: Vec<_> = self.panes.iter().map(Pane::active_tab)
                 .filter(|tab| tab.needs_scan).map(|tab| tab.id).collect();
@@ -6569,10 +6802,16 @@ fn load_shell_rows(
         let _ = this.update(cx, |app, cx| {
             let Some(menu) = app.context_menu.as_mut().filter(|menu| menu.id == id) else { return };
             menu.loading = None;
-            if result.is_none() && submenu.is_none() {
+            let Some(mut rows) = result else {
                 menu.shell = None;
-            }
-            let mut rows = result.unwrap_or_else(|| Arc::from([]));
+                menu.system_rows = Some(Arc::from([]));
+                menu.submenus.clear();
+                if let Some((_, depth)) = submenu {
+                    menu.change_submenu(depth, None);
+                }
+                cx.notify();
+                return;
+            };
             reuse_menu_icons(&mut rows, &mut app.context_menu_icons, &mut app.image_drops);
             if let Some((key, depth)) = submenu {
                 menu.submenus.insert(key, rows);

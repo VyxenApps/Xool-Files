@@ -51,7 +51,9 @@ pub struct AudioTrack {
 
 /// Analiza un archivo de audio y devuelve su forma de onda (120 barras)
 /// y su duración. Se ejecuta fuera del hilo de interfaz.
-pub fn analyze_audio(path: &Path) -> Option<AudioTrack> {
+pub fn analyze_audio(path: &Path, cancel: &std::sync::atomic::AtomicBool) -> Option<AudioTrack> {
+    use std::sync::atomic::Ordering;
+    if cancel.load(Ordering::Acquire) { return None; }
     let file = File::open(path).ok()?;
     let stream = MediaSourceStream::new(Box::new(file), Default::default());
 
@@ -87,7 +89,9 @@ pub fn analyze_audio(path: &Path) -> Option<AudioTrack> {
     let mut bucket_fill = 0u64;
     let mut total_frames = 0u64;
 
+    let mut converted: Option<AudioBuffer<f32>> = None;
     loop {
+        if cancel.load(Ordering::Acquire) { return None; }
         let packet = match format.next_packet() {
             Ok(packet) => packet,
             Err(SymphoniaError::IoError(err))
@@ -105,9 +109,13 @@ pub fn analyze_audio(path: &Path) -> Option<AudioTrack> {
             Err(_) => continue,
         };
 
-        let mut converted =
-            AudioBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec());
-        decoded.convert(&mut converted);
+        if converted.as_ref().is_none_or(|buffer| {
+            buffer.capacity() < decoded.capacity() || buffer.spec() != decoded.spec()
+        }) {
+            converted = Some(AudioBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec()));
+        }
+        let converted = converted.as_mut().expect("audio conversion buffer");
+        decoded.convert(converted);
         let frames = converted.frames();
         let channels = converted.spec().channels.count();
 

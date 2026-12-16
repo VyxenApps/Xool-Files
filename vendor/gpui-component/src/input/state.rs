@@ -2,7 +2,7 @@
 //!
 //! Based on the `Input` example from the `gpui` crate.
 //! https://github.com/zed-industries/zed/blob/main/crates/gpui/examples/input.rs
-// Modified by Xool Files to expose prefix selection for inline renaming.
+// Modified by Xool Files for inline rename selection ranges and colors.
 use anyhow::Result;
 use gpui::{
     Action, App, AppContext, Bounds, ClipboardItem, Context, Entity, EntityInputHandler,
@@ -272,6 +272,7 @@ pub struct InputState {
     /// - "Hello 世界💝" = 16
     /// - "💝" = 4
     pub(super) selected_range: Selection,
+    pub(super) selection_background: Option<gpui::Hsla>,
     pub(super) search_panel: Option<Entity<SearchPanel>>,
     pub(super) searchable: bool,
     /// Range for save the selected word, use to keep word range when drag move.
@@ -374,6 +375,7 @@ impl InputState {
             blink_cursor,
             history,
             selected_range: Selection::default(),
+            selection_background: None,
             search_panel: None,
             searchable: false,
             selected_word_range: None,
@@ -1639,6 +1641,14 @@ impl InputState {
             self.update_preferred_column();
         }
         cx.notify()
+    }
+
+    /// Override the highlight for selected text in this input only.
+    pub fn set_selection_background(&mut self, background: Option<gpui::Hsla>, cx: &mut Context<Self>) {
+        if self.selection_background != background {
+            self.selection_background = background;
+            cx.notify();
+        }
     }
 
     /// Selects the text from the start through the given UTF-8 byte boundary.

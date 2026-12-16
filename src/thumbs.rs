@@ -6,7 +6,8 @@ use std::fs;
 use std::io::{BufWriter, Read, Write};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::UNIX_EPOCH;
 
 use gpui::RenderImage;
@@ -18,9 +19,9 @@ use crate::platform;
 pub enum PreviewContent {
     Image(Arc<RenderImage>),
     Text(String),
+    Archive(crate::archives::Listing),
     Folder {
         count: usize,
-        size: u64,
         names: Vec<String>,
     },
     Media {
@@ -159,7 +160,7 @@ fn disk_get(key: u64) -> Option<Arc<RenderImage>> {
     ])))
 }
 
-fn disk_put(key: u64, image: &Arc<RenderImage>) {
+fn disk_put(generation: usize, key: u64, image: &Arc<RenderImage>) {
     let Some(path) = cache_file(key) else {
         return;
     };
@@ -178,7 +179,10 @@ fn disk_put(key: u64, image: &Arc<RenderImage>) {
     let Some(directory) = path.parent() else {
         return;
     };
-    let _guard = cache_write_lock().lock().ok();
+    let Ok(_guard) = cache_write_lock().lock() else { return; };
+    if generation != CACHE_GENERATION.load(Ordering::Acquire) || path.exists() {
+        return;
+    }
     let _ = fs::create_dir_all(directory);
     let temporary = path.with_extension("tmp");
     let written = (|| -> std::io::Result<()> {
@@ -205,9 +209,22 @@ fn cached(key: u64) -> Option<Arc<RenderImage>> {
     Some(image)
 }
 
+static CACHE_GENERATION: AtomicUsize = AtomicUsize::new(0);
+
 fn cache_store(key: u64, image: &Arc<RenderImage>) {
     memory_put(key, image);
-    disk_put(key, image);
+    type CacheJob = (usize, u64, Arc<RenderImage>);
+    static WRITER: OnceLock<Option<mpsc::SyncSender<CacheJob>>> = OnceLock::new();
+    if let Some(sender) = WRITER.get_or_init(|| {
+        let (sender, receiver) = mpsc::sync_channel::<CacheJob>(3);
+        std::thread::Builder::new().name("xool-thumbnail-cache".into()).spawn(move || {
+            while let Ok((generation, key, image)) = receiver.recv() {
+                disk_put(generation, key, &image);
+            }
+        }).ok().map(|_| sender)
+    }) {
+        let _ = sender.try_send((CACHE_GENERATION.load(Ordering::Acquire), key, image.clone()));
+    }
 }
 
 fn note_cache_write() {
@@ -280,6 +297,8 @@ pub fn cache_stats() -> (u64, usize) {
 
 /// Vacía la caché en memoria y en disco.
 pub fn clear_cache() -> Result<(), String> {
+    let _disk = cache_write_lock().lock().ok();
+    CACHE_GENERATION.fetch_add(1, Ordering::AcqRel);
     if let Ok(mut cache) = memory_cache().lock() {
         cache.map.clear();
         cache.order.clear();
@@ -305,7 +324,8 @@ pub fn clear_cache() -> Result<(), String> {
     Ok(())
 }
 
-pub fn thumbnail(path: &Path, kind: FileKind, size: u32) -> Option<Arc<RenderImage>> {
+fn thumbnail(path: &Path, kind: FileKind, size: u32, priority: bool, cancel: &AtomicBool) -> Option<Arc<RenderImage>> {
+    if cancel.load(Ordering::Acquire) { return None; }
     let tag = match kind {
         FileKind::Folder => "dir",
         FileKind::Image => "img-exif",
@@ -320,24 +340,29 @@ pub fn thumbnail(path: &Path, kind: FileKind, size: u32) -> Option<Arc<RenderIma
             return Some(image);
         }
     }
+    let native_size = size.max(48);
     let image = match kind {
         FileKind::Folder => platform::shell_thumbnail(path, size),
-        FileKind::Image => image_thumb(path, size).or_else(|| platform::shell_thumbnail(path, size)),
-        FileKind::Video => platform::shell_thumbnail(path, size),
+        FileKind::Image => decode_image(path, size, 0., priority, cancel).or_else(|| {
+            (!cancel.load(Ordering::Acquire))
+                .then(|| platform::shell_thumbnail(path, native_size)).flatten()
+        }),
+        FileKind::Video => platform::shell_thumbnail(path, native_size),
         FileKind::Document => {
             let ext = path
                 .extension()
                 .map(|ext| ext.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
             if matches!(ext.as_str(), "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx") {
-                platform::shell_thumbnail(path, size)
+                platform::shell_thumbnail(path, native_size)
             } else {
                 None
             }
         }
-        FileKind::Archive => platform::shell_thumbnail(path, size),
+        FileKind::Archive => platform::shell_thumbnail(path, native_size),
         _ => None,
-    };
+    }.map(|image| if size < 128 { platform::fit_render_image(image, size) } else { image });
+    if cancel.load(Ordering::Acquire) { return None; }
     if let (Some(key), Some(image)) = (key, image.as_ref()) {
         cache_store(key, image);
     }
@@ -351,26 +376,71 @@ pub fn entry_visual(
     kind: FileKind,
     size: u32,
 ) -> (Option<Arc<RenderImage>>, Option<Arc<RenderImage>>) {
-    let thumb = thumbnail(path, kind, size);
-    if thumb.is_some() {
+    entry_visual_cancellable(path, is_dir, kind, size, &AtomicBool::new(false))
+}
+
+pub fn entry_visual_cancellable(
+    path: &Path, is_dir: bool, kind: FileKind, size: u32, cancel: &AtomicBool,
+) -> (Option<Arc<RenderImage>>, Option<Arc<RenderImage>>) {
+    let thumb = thumbnail(path, kind, size, false, cancel);
+    if thumb.is_some() || cancel.load(Ordering::Acquire) {
         return (thumb, None);
     }
     (thumb, platform::shell_icon(path, is_dir, size))
 }
 
 pub fn image_thumb(path: &Path, max: u32) -> Option<Arc<RenderImage>> {
-    decode_image(path, max, 0.)
+    decode_image(path, max, 0., false, &AtomicBool::new(false))
 }
 
 pub(crate) fn background_image(path: &Path, blur: u8) -> Option<Arc<RenderImage>> {
-    decode_image(path, 1280, f32::from(blur))
+    decode_image(path, 1280, f32::from(blur), false, &AtomicBool::new(false))
 }
 
-fn decode_image(path: &Path, max: u32, blur: f32) -> Option<Arc<RenderImage>> {
-    // Rapid navigation can overlap preview and thumbnail jobs. Bound decoding
-    // memory even while old jobs finish, especially for large TIFF/PNG images.
-    static DECODER: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _decoder = DECODER.lock().ok()?;
+struct DecoderGate {
+    // (an active decoder, number of selected-image previews waiting)
+    state: Mutex<(bool, usize)>,
+    ready: Condvar,
+}
+
+struct DecoderPermit<'a>(&'a DecoderGate);
+
+impl DecoderGate {
+    const fn new() -> Self {
+        Self { state: Mutex::new((false, 0)), ready: Condvar::new() }
+    }
+
+    fn acquire(&self, priority: bool, cancel: &AtomicBool) -> Option<DecoderPermit<'_>> {
+        let mut state = self.state.lock().ok()?;
+        if priority { state.1 += 1; }
+        while !cancel.load(Ordering::Acquire) && (state.0 || !priority && state.1 > 0) {
+            // A superseded job doesn't wait for a long decode to finish.
+            state = self.ready.wait_timeout(state, std::time::Duration::from_millis(25)).ok()?.0;
+        }
+        if priority { state.1 -= 1; }
+        if cancel.load(Ordering::Acquire) {
+            self.ready.notify_all();
+            return None;
+        }
+        state.0 = true;
+        Some(DecoderPermit(self))
+    }
+}
+
+impl Drop for DecoderPermit<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.state.lock() {
+            state.0 = false;
+            self.0.ready.notify_all();
+        }
+    }
+}
+
+fn decode_image(path: &Path, max: u32, blur: f32, priority: bool, cancel: &AtomicBool) -> Option<Arc<RenderImage>> {
+    // Keep the existing one-image memory bound; a selected image goes ahead of
+    // the waiting tiles, rather than starting another full-size allocation.
+    static DECODER: DecoderGate = DecoderGate::new();
+    let _decoder = DECODER.acquire(priority, cancel)?;
     let mut reader = image::ImageReader::open(path)
         .ok()?
         .with_guessed_format()
@@ -385,11 +455,18 @@ fn decode_image(path: &Path, max: u32, blur: f32) -> Option<Arc<RenderImage>> {
     decoder.set_limits(limits).ok()?;
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
     let decoded = image::DynamicImage::from_decoder(decoder).ok()?;
+    if cancel.load(Ordering::Acquire) { return None; }
     // `resize` con Lanczos3 conserva la proporción y mantiene nitidez; solo
     // se reduce cuando la imagen supera el tamaño pedido.
-    let limit = max.max(32);
+    let limit = max.max(1);
     let mut resized = if decoded.width() > limit || decoded.height() > limit {
-        decoded.resize(limit, limit, image::imageops::FilterType::Lanczos3)
+        if !priority && blur == 0. && limit <= 256 {
+            // Area averaging is a faster fit for small tiles; keep Lanczos
+            // for the final inspector image and for larger sizes.
+            decoded.thumbnail(limit, limit)
+        } else {
+            decoded.resize(limit, limit, image::imageops::FilterType::Lanczos3)
+        }
     } else {
         decoded
     };
@@ -407,18 +484,27 @@ fn decode_image(path: &Path, max: u32, blur: f32) -> Option<Arc<RenderImage>> {
     ])))
 }
 
-pub fn preview(path: &Path, is_dir: bool, kind: FileKind, max: u32) -> PreviewContent {
+pub fn preview(path: &Path, is_dir: bool, kind: FileKind, max: u32, cancel: &AtomicBool) -> PreviewContent {
     if is_dir {
-        let (count, size, names) = fs_model::folder_summary(path, 12);
+        let (count, names) = fs_model::folder_summary(path, 12);
         return PreviewContent::Folder {
             count,
-            size,
             names,
         };
     }
 
+    if crate::archives::supports(path) {
+        return match crate::archives::list(path) {
+            Ok(listing) => PreviewContent::Archive(listing),
+            Err(_) => PreviewContent::Message(crate::i18n::tr(
+                "No se pudo leer el contenido del archivo comprimido.",
+                "Could not read the archive contents.",
+            ).into()),
+        };
+    }
+
     if kind == FileKind::Image {
-        if let Some(image) = thumbnail(path, FileKind::Image, max) {
+        if let Some(image) = thumbnail(path, FileKind::Image, max, true, cancel) {
             return PreviewContent::Image(image);
         }
     }
@@ -434,7 +520,15 @@ pub fn preview(path: &Path, is_dir: bool, kind: FileKind, max: u32) -> PreviewCo
         kind,
         FileKind::Video | FileKind::Audio | FileKind::Document | FileKind::Archive
     ) {
-        let thumb = platform::shell_thumbnail(path, max);
+        let key = cache_key(path, max, "media-preview");
+        let thumb = key.and_then(cached).or_else(|| {
+            if cancel.load(Ordering::Acquire) { return None; }
+            let image = platform::shell_thumbnail(path, max)?;
+            if let Some(key) = key.filter(|_| !cancel.load(Ordering::Acquire)) {
+                cache_store(key, &image);
+            }
+            Some(image)
+        });
         return PreviewContent::Media { thumb, kind };
     }
 
@@ -445,6 +539,40 @@ pub fn preview(path: &Path, is_dir: bool, kind: FileKind, max: u32) -> PreviewCo
 mod orientation_tests {
     use super::*;
     use image::{ExtendedColorType, ImageEncoder};
+
+    #[test]
+    fn selected_image_goes_before_waiting_tiles_and_stale_work_exits() {
+        use std::{thread, time::{Duration, Instant}};
+        let gate = DecoderGate::new();
+        let active = AtomicBool::new(false);
+        let cancelled = AtomicBool::new(true);
+        let first = gate.acquire(false, &active).unwrap();
+        assert!(gate.acquire(false, &cancelled).is_none());
+        let (tx, rx) = mpsc::channel();
+        thread::scope(|scope| {
+            let tile_tx = tx.clone();
+            let g = &gate;
+            let flag = &active;
+            scope.spawn(move || {
+                let _tile = g.acquire(false, flag).unwrap();
+                tile_tx.send("tile").unwrap();
+            });
+            let preview_tx = tx.clone();
+            scope.spawn(move || {
+                let _preview = g.acquire(true, flag).unwrap();
+                preview_tx.send("selected").unwrap();
+            });
+            let limit = Instant::now() + Duration::from_secs(2);
+            while gate.state.lock().unwrap().1 == 0 && Instant::now() < limit {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let selected_queued = gate.state.lock().unwrap().1 == 1;
+            drop(first);
+            assert!(selected_queued);
+            assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "selected");
+            assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "tile");
+        });
+    }
 
     #[test]
     fn thumbnail_applies_jpeg_orientation_in_both_directions() {

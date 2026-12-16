@@ -1,11 +1,18 @@
 //! Context menus contributed by Windows and installed Shell extensions.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use futures::channel::oneshot;
 use gpui::RenderImage;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -30,17 +37,18 @@ use crate::{fs_model, platform};
 const FIRST: u32 = 1;
 const LAST: u32 = 0x7fff;
 const MODERN_COMMAND: u32 = 0x10000;
+pub const WORKER_ARG: &str = "--shell-menu-worker";
+const MENU_TIMEOUT: Duration = Duration::from_secs(3);
 // Class published by WinRAR's FileExplorerContextMenus manifest.
 const WINRAR_COMMAND: GUID = GUID::from_u128(0xb41db860_64e4_11d2_9906_e49fadc173ca);
 
-#[derive(Clone, PartialEq, Eq)]
 pub enum ShellTarget {
     Selection(Vec<PathBuf>),
     SidebarLocation(PathBuf),
     Background(PathBuf),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 pub enum ShellAction {
     Invoke(u32),
     Expand(u32),
@@ -65,35 +73,22 @@ pub struct ShellClient(mpsc::Sender<Request>);
 
 enum Request {
     Expand(u32, oneshot::Sender<ShellRows>),
-    Invoke(u32, bool, oneshot::Sender<Result<(), String>>),
+    Invoke(u32, oneshot::Sender<Result<(), String>>),
 }
 
 impl ShellClient {
     pub fn start(owner: isize, target: ShellTarget) -> (Self, oneshot::Receiver<ShellRows>) {
+        Self::start_with_exe(std::env::current_exe(), owner, target)
+    }
+
+    fn start_with_exe(
+        exe: io::Result<PathBuf>, owner: isize, target: ShellTarget,
+    ) -> (Self, oneshot::Receiver<ShellRows>) {
         let (requests, worker) = mpsc::channel();
         let (ready, result) = oneshot::channel();
         std::thread::spawn(move || {
-            if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_err() {
-                return;
-            }
-            {
-                if let Some(mut menu) = ShellMenu::open(HWND(owner as *mut _), target)
-                    && ready.send(menu.root_rows()).is_ok()
-                {
-                    while let Ok(request) = worker.recv() {
-                        match request {
-                            Request::Expand(key, result) => {
-                                let _ = result.send(menu.expand(key));
-                            }
-                            Request::Invoke(offset, synchronous, result) => {
-                                let _ = result.send(menu.invoke(offset, synchronous));
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            unsafe { CoUninitialize() };
+            let Ok(exe) = exe else { return };
+            run_shell_session(&exe, owner, target, worker, ready);
         });
         (Self(requests), result)
     }
@@ -104,11 +99,210 @@ impl ShellClient {
         receiver
     }
 
-    pub fn invoke(&self, offset: u32, synchronous: bool) -> oneshot::Receiver<Result<(), String>> {
+    pub fn invoke(&self, offset: u32) -> oneshot::Receiver<Result<(), String>> {
         let (result, receiver) = oneshot::channel();
-        let _ = self.0.send(Request::Invoke(offset, synchronous, result));
+        let _ = self.0.send(Request::Invoke(offset, result));
         receiver
     }
+}
+
+// A Shell extension runs in the process that asks for its menu. Keep that
+// process separate from the file manager, including for submenus and commands.
+fn run_shell_session(
+    exe: &Path, owner: isize, target: ShellTarget, requests: mpsc::Receiver<Request>,
+    ready: oneshot::Sender<ShellRows>,
+) {
+    let Ok(mut child) = Command::new(exe).arg(WORKER_ARG)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0).spawn()
+    else { return };
+    let mut input = child.stdin.take().unwrap();
+    let output = child.stdout.take().unwrap();
+    let (sender, replies) = mpsc::sync_channel(1);
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(output).lines() {
+            let Ok(line) = line else { break };
+            if sender.send(line).is_err() { break; }
+        }
+    });
+    let ready_request = OpenMenu { owner, target: target.into(), english: crate::i18n::is_english() };
+    if write_message(&mut input, &ready_request).is_ok()
+        && let Some(rows) = read_reply::<Vec<WorkerRow>>(&replies, MENU_TIMEOUT)
+        && ready.send(rows.into_iter().map(ShellRow::from).collect()).is_ok()
+    {
+        while let Ok(request) = requests.recv() {
+            match request {
+                Request::Expand(key, reply) => {
+                    if write_message(&mut input, &WorkerRequest::Expand(key)).is_err() { break; }
+                    let Some(rows) = read_reply::<Vec<WorkerRow>>(&replies, MENU_TIMEOUT) else { break };
+                    let _ = reply.send(rows.into_iter().map(ShellRow::from).collect());
+                }
+                Request::Invoke(offset, reply) => {
+                    if write_message(&mut input, &WorkerRequest::Invoke(offset)).is_ok()
+                        && let Some(result) = read_reply(&replies, Duration::from_secs(120))
+                    {
+                        let _ = reply.send(result);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    drop(input);
+    drop(replies);
+    // Give the worker time to release its COM objects after stdin closes.
+    for _ in 0..20 {
+        if !matches!(child.try_wait(), Ok(None)) { break; }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = reader.join();
+}
+
+fn read_reply<T: DeserializeOwned>(replies: &mpsc::Receiver<String>, timeout: Duration) -> Option<T> {
+    serde_json::from_str(&replies.recv_timeout(timeout).ok()?).ok()
+}
+
+fn write_message(writer: &mut impl Write, message: &impl Serialize) -> io::Result<()> {
+    serde_json::to_writer(&mut *writer, message)?;
+    writer.write_all(b"\n")?;
+    writer.flush()
+}
+
+#[derive(Deserialize, Serialize)]
+struct OpenMenu {
+    owner: isize,
+    target: WorkerTarget,
+    english: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+enum WorkerTarget {
+    Selection(Vec<Vec<u16>>),
+    SidebarLocation(Vec<u16>),
+    Background(Vec<u16>),
+}
+
+impl From<ShellTarget> for WorkerTarget {
+    fn from(target: ShellTarget) -> Self {
+        let encode = |path: PathBuf| path.as_os_str().encode_wide().collect();
+        match target {
+            ShellTarget::Selection(paths) => Self::Selection(paths.into_iter().map(encode).collect()),
+            ShellTarget::SidebarLocation(path) => Self::SidebarLocation(encode(path)),
+            ShellTarget::Background(path) => Self::Background(encode(path)),
+        }
+    }
+}
+
+impl From<WorkerTarget> for ShellTarget {
+    fn from(target: WorkerTarget) -> Self {
+        let decode = |path: Vec<u16>| PathBuf::from(OsString::from_wide(&path));
+        match target {
+            WorkerTarget::Selection(paths) => Self::Selection(paths.into_iter().map(decode).collect()),
+            WorkerTarget::SidebarLocation(path) => Self::SidebarLocation(decode(path)),
+            WorkerTarget::Background(path) => Self::Background(decode(path)),
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+enum WorkerRequest {
+    Expand(u32),
+    Invoke(u32),
+}
+
+#[derive(Deserialize, Serialize)]
+enum WorkerRow {
+    Separator,
+    Item {
+        label: String,
+        icon: Option<(u32, u32, Vec<u8>)>,
+        action: ShellAction,
+        enabled: bool,
+        checked: bool,
+    },
+}
+
+impl From<&ShellRow> for WorkerRow {
+    fn from(row: &ShellRow) -> Self {
+        match row {
+            ShellRow::Separator => Self::Separator,
+            ShellRow::Item { label, icon, action, enabled, checked } => Self::Item {
+                label: label.clone(),
+                icon: icon.as_ref().and_then(|icon| {
+                    let size = icon.size(0);
+                    Some((size.width.0 as u32, size.height.0 as u32, icon.as_bytes(0)?.to_vec()))
+                }),
+                action: *action,
+                enabled: *enabled,
+                checked: *checked,
+            },
+        }
+    }
+}
+
+impl From<WorkerRow> for ShellRow {
+    fn from(row: WorkerRow) -> Self {
+        match row {
+            WorkerRow::Separator => Self::Separator,
+            WorkerRow::Item { label, icon, action, enabled, checked } => Self::Item {
+                label,
+                icon: icon.and_then(|(width, height, pixels)| {
+                    let buffer = image::RgbaImage::from_raw(width, height, pixels)?;
+                    Some(Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(buffer)])))
+                }),
+                action,
+                enabled,
+                checked,
+            },
+        }
+    }
+}
+
+pub fn run_worker() {
+    use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetErrorMode(mode: u32) -> u32;
+        fn GetStdHandle(handle: u32) -> HANDLE;
+    }
+
+    unsafe {
+        const SEM_FAILCRITICALERRORS: u32 = 0x0001;
+        const SEM_NOGPFAULTERRORBOX: u32 = 0x0002;
+        const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+        const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+        for standard in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE] {
+            let _ = SetHandleInformation(GetStdHandle(standard), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
+        }
+    }
+    if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok() {
+        let _ = serve_menu(io::stdin().lock(), io::stdout().lock());
+        unsafe { CoUninitialize() };
+    }
+}
+
+fn serve_menu(input: impl BufRead, mut output: impl Write) -> Option<()> {
+    let mut lines = input.lines();
+    let open: OpenMenu = serde_json::from_str(&lines.next()?.ok()?).ok()?;
+    use crate::i18n::Language;
+    crate::i18n::set(if open.english { Language::English } else { Language::Spanish });
+    let mut menu = ShellMenu::open(HWND(open.owner as *mut _), open.target.into())?;
+    let encode_rows = |rows: ShellRows| rows.iter().map(WorkerRow::from).collect::<Vec<_>>();
+    write_message(&mut output, &encode_rows(menu.root_rows())).ok()?;
+    for line in lines {
+        match serde_json::from_str(&line.ok()?).ok()? {
+            WorkerRequest::Expand(key) => write_message(&mut output, &encode_rows(menu.expand(key))).ok()?,
+            WorkerRequest::Invoke(offset) => {
+                write_message(&mut output, &menu.invoke(offset)).ok()?;
+                break;
+            }
+        }
+    }
+    Some(())
 }
 
 struct Pidl(*mut ITEMIDLIST);
@@ -389,7 +583,7 @@ impl ShellMenu {
         }
     }
 
-    fn invoke(&self, offset: u32, synchronous: bool) -> Result<(), String> {
+    fn invoke(&self, offset: u32) -> Result<(), String> {
         if offset >= MODERN_COMMAND {
             return self
                 .winrar
@@ -399,11 +593,7 @@ impl ShellMenu {
         }
         let command = CMINVOKECOMMANDINFO {
             cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
-            fMask: if synchronous {
-                windows::Win32::UI::Shell::SEE_MASK_NOASYNC
-            } else {
-                0
-            },
+            fMask: windows::Win32::UI::Shell::SEE_MASK_NOASYNC,
             hwnd: self.owner,
             lpVerb: PCSTR(offset as usize as *const u8),
             nShow: SW_SHOWNORMAL.0,
@@ -601,7 +791,8 @@ mod tests {
             (["girar a la derecha", "rotate right"], (32, 48)),
             (["girar a la izquierda", "rotate left"], (48, 32)),
         ] {
-            let (client, rows) = ShellClient::start(0, ShellTarget::Selection(vec![path.clone()]));
+            let exe = std::env::var_os("XOOL_SHELL_TEST_EXE").expect("Path to the compiled Xool Files executable");
+            let (client, rows) = ShellClient::start_with_exe(Ok(exe.into()), 0, ShellTarget::Selection(vec![path.clone()]));
             let rows = receive(rows);
             let offset = rows
                 .iter()
@@ -615,7 +806,7 @@ mod tests {
                     _ => None,
                 })
                 .expect("Windows photo rotation action");
-            receive(client.invoke(offset, true)).expect("Windows rotated the image");
+            receive(client.invoke(offset)).expect("Windows rotated the image");
             let deadline = Instant::now() + Duration::from_secs(4);
             loop {
                 if let Some(image) = crate::thumbs::image_thumb(&path, 64)
